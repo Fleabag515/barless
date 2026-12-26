@@ -607,8 +607,8 @@ impl eframe::App for App {
             if self.tools.is_none() {
                 Frame::new().fill(ROW).corner_radius(8).inner_margin(12).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(RichText::new("barless needs ffmpeg, which was not found.").color(BAD));
-                    ui.label("Run this in a terminal, then press Check again:");
+                    ui.label(RichText::new("barless needs ffmpeg 6 or newer, which was not found.").color(BAD));
+                    ui.label("Run this in a terminal, then press Check again. A newer ffmpeg and ffprobe placed next to barless also work.");
                     ui.horizontal(|ui| {
                         ui.monospace(NO_FFMPEG);
                         if ui.button("Copy").clicked() {

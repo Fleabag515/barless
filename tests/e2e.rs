@@ -234,7 +234,9 @@ fn fit_rare_keyframes() {
 fn split_and_crop_keep_every_pixel() {
     let d = Dir::new("split");
     let src = d.0.join("a.mp4");
-    rotating(&src, 5.0, 7.0, 10.0, X264);
+    let mut e = X264.to_vec();
+    e.extend(["-force_key_frames", "5,7"]);
+    rotating(&src, 5.0, 7.0, 10.0, &e);
     assert_eq!(barless(&[], &src).0, 3, "must not guess when nobody can answer");
     assert_eq!(d.files().len(), 1);
 

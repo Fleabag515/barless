@@ -16,7 +16,7 @@ fn exe(name: &str) -> String {
     format!("{name}{}", std::env::consts::EXE_SUFFIX)
 }
 
-/// Look next to the program, then on PATH.
+/// Look next to the program, then on PATH, for ffmpeg 6 or newer.
 pub fn find_tools() -> Option<Tools> {
     let mut dirs = Vec::new();
     if let Some(d) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
@@ -37,7 +37,17 @@ pub fn find_tools() -> Option<Tools> {
     }
     dirs.into_iter()
         .map(|d| Tools { ffmpeg: d.join(exe("ffmpeg")), ffprobe: d.join(exe("ffprobe")) })
-        .find(|t| t.ffmpeg.is_file() && t.ffprobe.is_file())
+        .find(|t| t.ffmpeg.is_file() && t.ffprobe.is_file() && new_enough(&t.ffmpeg))
+}
+
+/// Version 6 brought options this program cannot do without. Development
+/// builds have no plain number and are taken as new.
+fn new_enough(ffmpeg: &Path) -> bool {
+    let Ok(o) = command(ffmpeg).arg("-version").stdin(Stdio::null()).output() else { return false };
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    let version = text.split_whitespace().nth(2).unwrap_or("").trim_start_matches('n');
+    let major = version.split(|c: char| !c.is_ascii_digit()).next().and_then(|v| v.parse::<u32>().ok());
+    o.status.success() && major.map_or(true, |m| m >= 6)
 }
 
 /// Build an argument list from a mix of string types.

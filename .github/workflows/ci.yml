@@ -29,17 +29,52 @@ jobs:
       - name: Install ffmpeg
         run: |
           case "$RUNNER_OS" in
-            Linux) sudo apt-get update && sudo apt-get install -y ffmpeg ;;
+            Linux)
+              # This system's own ffmpeg is too old. Building here keeps the
+              # program usable on systems from 2022 on.
+              a=${{ matrix.name }}
+              mkdir -p "$HOME/ff" && cd "$HOME/ff"
+              for t in ffmpeg ffprobe; do
+                curl -fsSL --retry 3 -o $t https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/$t-$a
+              done
+              case $a in
+                linux-x64) printf '%s  %s\n' e7e7fb30477f717e6f55f9180a70386c62677ef8a4d4d1a5d948f4098aa3eb99 ffmpeg 4f231a1960d83e403d08f7971e271707bec278a9ae18e21b8b5b03186668450d ffprobe ;;
+                linux-arm64) printf '%s  %s\n' 6bb182d0d75d23028db82e9e4f723ca69b853d055698486e6984ddb2c06fb8ce ffmpeg d17ae9b4c297d48e2521ba14e417bb0537c6ff77c584cdbcd6bb0d8d0307a2e8 ffprobe ;;
+              esac | sha256sum -c
+              chmod +x ffmpeg ffprobe && echo "$HOME/ff" >> "$GITHUB_PATH" ;;
             macOS) brew install ffmpeg ;;
             Windows) choco install ffmpeg -y --no-progress ;;
           esac
-      - run: rustup update stable && rustup default stable && rustup target add ${{ matrix.target }} $CLI
+      - run: rustup update stable && rustup default stable && for t in $(printf '%s\n' ${{ matrix.target }} $CLI | sort -u); do rustup target add $t; done
       - name: Test
         run: cargo test --profile quick --locked --no-default-features --target $CLI
       - name: Build command line
         run: cargo build --release --locked --no-default-features --bin barless-cli --target $CLI
       - name: Build window
         run: cargo build --release --locked --bin barless --target ${{ matrix.target }}
+      - name: Open the window and crop two videos in it
+        if: runner.os != 'Windows'
+        run: |
+          cargo build --profile quick --locked --features selftest --bin barless --target ${{ matrix.target }}
+          mkdir -p shots/v
+          for n in one two; do
+            ffmpeg -v error -y -f lavfi -i "testsrc2=s=404x720:r=30:d=4,pad=1280:720:438:0" -pix_fmt yuv420p shots/v/$n.mp4
+          done
+          run=""
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get install -y xvfb libgl1-mesa-dri libgl1 libegl1 libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2
+            run="xvfb-run -a -s '-screen 0 1280x900x24'"
+          fi
+          export BARLESS_X=100 BARLESS_SHOTS=shots/ BARLESS_CLICKS="shot 830,729 1,1 1,1 1,1 wait shot 1,1 1,1"
+          eval "$run target/${{ matrix.target }}/quick/barless shots/v" & pid=$!
+          for i in $(seq 90); do kill -0 $pid 2>/dev/null || break; sleep 1; done
+          kill $pid 2>/dev/null || true
+          ls -l shots shots/v
+          for f in shots/*.ppm; do ffmpeg -v error -y -i $f ${f%.ppm}.png; done
+          test -s shots/v/one.cropped.mp4 && test -s shots/v/two.cropped.mp4
+      - if: always() && runner.os != 'Windows'
+        uses: actions/upload-artifact@v4
+        with: { name: "window-${{ matrix.name }}-picture", path: "shots/*.png", if-no-files-found: ignore }
       - name: Package
         run: |
           mkdir dist
@@ -74,7 +109,7 @@ jobs:
       contents: write
     steps:
       - uses: actions/download-artifact@v4
-        with: { path: dist, merge-multiple: true }
+        with: { path: dist, merge-multiple: true, pattern: "*-*64" }
       - run: cd dist && sha256sum * > SHA256SUMS && gh release create "$GITHUB_REF_NAME" * --repo "$GITHUB_REPOSITORY" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}

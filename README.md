@@ -12,13 +12,17 @@ The original is never changed. You get `name.cropped.mp4` next to it.
 
 ## Install
 
-1. Install ffmpeg:
+1. Install ffmpeg, version 6 or newer:
 
    | System | Command |
    |---|---|
    | Windows | `winget install Gyan.FFmpeg` |
    | macOS | `brew install ffmpeg` |
    | Debian, Ubuntu, Mint | `sudo apt install ffmpeg` |
+
+   Ubuntu 22.04, Mint 21 and older ship a version that is too old. Put a newer
+   `ffmpeg` and `ffprobe` next to barless, for example from
+   [these builds](https://github.com/BtbN/FFmpeg-Builds/releases).
 
 2. Get barless:
 

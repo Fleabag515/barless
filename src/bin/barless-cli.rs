@@ -299,11 +299,11 @@ fn dropped(line: &str) -> Vec<PathBuf> {
 }
 
 const NO_FFMPEG: &str = if cfg!(windows) {
-    "barless needs ffmpeg. Install it with:  winget install Gyan.FFmpeg\nThen open barless again."
+    "barless needs ffmpeg 6 or newer. Install it with:  winget install Gyan.FFmpeg\nThen open barless again."
 } else if cfg!(target_os = "macos") {
-    "barless needs ffmpeg. Install it with:  brew install ffmpeg"
+    "barless needs ffmpeg 6 or newer. Install it with:  brew install ffmpeg"
 } else {
-    "barless needs ffmpeg. Install it with your package manager, e.g.:  sudo apt install ffmpeg"
+    "barless needs ffmpeg 6 or newer. Install it with your package manager, e.g.:  sudo apt install ffmpeg\nIf that one is too old, put a newer ffmpeg and ffprobe next to barless."
 };
 
 fn main() {
