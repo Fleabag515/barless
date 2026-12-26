@@ -125,24 +125,20 @@ pub struct Piece {
     pub encode: Option<Vec<Change>>,
 }
 
+/// Input options and filter for the frames from `from` up to, not including,
+/// `to`. In the video's own ticks: seconds would get rounded.
 fn window(p: &Probe, from: Option<i64>, to: Option<i64>) -> (Args, String) {
-    let eps = p.secs(1) / 2.0;
     let mut input = Args::new();
-    let mut trim = String::from("trim=start=");
-    match from {
-        Some(x) => {
-            let rel = p.secs(x) - p.start - 1.0;
-            if rel > 0.0 && p.seekable {
-                input = args!["-noaccurate_seek", "-ss", format!("{rel:.6}")];
-            }
-            trim += &format!("{:.7}", p.secs(x) - eps);
+    let mut trim = vec![];
+    if let Some(x) = from {
+        let rel = p.secs(x) - p.start - 1.0;
+        if rel > 0.0 && p.seekable {
+            input = args!["-noaccurate_seek", "-ss", format!("{rel:.6}")];
         }
-        None => trim += "-1000000",
+        trim.push(format!("start_pts={x}"));
     }
-    if let Some(x) = to {
-        trim += &format!(":end={:.7}", p.secs(x) - eps);
-    }
-    (input, trim)
+    trim.extend(to.map(|x| format!("end_pts={x}")));
+    (input, if trim.is_empty() { "null".into() } else { format!("trim={}", trim.join(":")) })
 }
 
 /// Find the exact frame where each run of samples turns into the next.

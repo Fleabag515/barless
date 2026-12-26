@@ -235,7 +235,8 @@ fn split_and_crop_keep_every_pixel() {
     let d = Dir::new("split");
     let src = d.0.join("a.mp4");
     let mut e = X264.to_vec();
-    e.extend(["-force_key_frames", "5,7"]);
+    // Few threads: then the frames looked at first end right on the change.
+    e.extend(["-force_key_frames", "5,7", "-threads", "4"]);
     rotating(&src, 5.0, 7.0, 10.0, &e);
     assert_eq!(barless(&[], &src).0, 3, "must not guess when nobody can answer");
     assert_eq!(d.files().len(), 1);
@@ -416,4 +417,21 @@ fn overlays_can_be_ignored() {
     assert_eq!(code, 0, "{text}");
     assert_eq!(d.files().len(), 2, "{:?}", d.files());
     assert!(sums(&d.0.join("a.cropped.mkv"), "null") == sums(&src, "crop=640:480:320:120:exact=1"));
+}
+
+/// Every possible cut position, so no rounding can hide.
+#[test]
+fn cut_is_exact_wherever_it_falls() {
+    let d = Dir::new("rounding");
+    for (i, frames) in [61, 62, 63, 64, 65, 66].into_iter().enumerate() {
+        let src = d.0.join(format!("{i}.mkv"));
+        let g = format!(
+            "testsrc2=s=202x360:r=30000/1001:d=9,trim=end_frame={frames},pad=640:360:218:0,setsar=1[a];testsrc2=s=640x360:r=30000/1001:d=9,trim=end_frame=90,setsar=1[b];[a][b]concat[v]"
+        );
+        make(&src, &g, 5.0, &[X264, &["-g", "30", "-sc_threshold", "0", "-threads", "4"]].concat());
+        assert_eq!(barless(&["--mode", "split"], &src).0, 0);
+        for (n, len) in [(1, frames), (2, 90)] {
+            assert_eq!(sums(&d.0.join(format!("{i}.cropped.part{n}.mkv")), "null").len(), len, "file {i} part {n}");
+        }
+    }
 }
