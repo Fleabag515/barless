@@ -705,7 +705,9 @@ mod selftest {
                     std::fs::write(name, out).unwrap();
                 });
             } else if let Some((x, y)) = step.split_once(',') {
-                let pos = egui::pos2(x.parse().unwrap(), y.parse().unwrap());
+                let y: f32 = y.parse().unwrap();
+                // Below zero counts from the bottom, as screens differ in size.
+                let pos = egui::pos2(x.parse().unwrap(), if y < 0.0 { ctx.content_rect().height() + y } else { y });
                 raw.events.push(Event::PointerMoved(pos));
                 for pressed in [true, false] {
                     raw.events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() });

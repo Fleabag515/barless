@@ -65,7 +65,7 @@ jobs:
             sudo apt-get install -y xvfb libgl1-mesa-dri libgl1 libegl1 libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2
             run="xvfb-run -a -s '-screen 0 1280x900x24'"
           fi
-          export BARLESS_X=100 BARLESS_SHOTS=shots/ BARLESS_CLICKS="shot 830,729 1,1 1,1 1,1 wait shot 1,1 1,1"
+          export BARLESS_X=100 BARLESS_SHOTS=shots/ BARLESS_CLICKS="shot 830,-71 1,1 1,1 1,1 wait shot 1,1 1,1"
           eval "$run target/${{ matrix.target }}/quick/barless shots/v" & pid=$!
           for i in $(seq 90); do kill -0 $pid 2>/dev/null || break; sleep 1; done
           kill $pid 2>/dev/null || true
