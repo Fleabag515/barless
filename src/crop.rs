@@ -1,7 +1,7 @@
 //! Planning and carrying out the crop.
 use crate::args;
-use crate::detect::{self, Layout, Rect, Sample};
-use crate::ff::{progress, progress_done, Args, Packet, Probe, Res, Tools};
+use crate::detect::{self, Layout, Look, Rect, Run, Sample};
+use crate::ff::{note, progress, Args, Packet, Probe, Res, Tools};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -69,7 +69,7 @@ pub fn snap(a: Rect, p: &Probe, hdr: Option<&Header>, trim: usize) -> Rect {
     Rect { l: lo(a.l, ux), t: lo(a.t, uy), r: hi(a.r, p.w, ux), b: hi(a.b, p.h, uy) }
 }
 
-pub fn scan(t: &Tools, f: &Path, p: &Probe, packets: &[Packet], tol: u8, thorough: bool) -> Res<Vec<Sample>> {
+pub fn scan(t: &Tools, f: &Path, p: &Probe, packets: &[Packet], look: Look, thorough: bool) -> Res<Vec<Sample>> {
     // Decoding only the self-contained frames is far faster. Good enough when
     // they come often; otherwise look at the video twice a second.
     let keys: Vec<f64> = packets.iter().filter(|k| k.key).filter_map(|k| k.pts).map(|x| p.secs(x)).collect();
@@ -84,10 +84,9 @@ pub fn scan(t: &Tools, f: &Path, p: &Probe, packets: &[Packet], tol: u8, thoroug
         };
         let mut out = Vec::new();
         t.gray_frames(f, p, input, &filter, |pts, px| {
-            out.push(Sample { pts, area: detect::picture_area(px, p.w, p.h, tol) });
+            out.push(look.sample(pts, px, p.w, p.h));
             progress("Looking for bars", (p.secs(pts) - p.start) / p.dur);
         })?;
-        progress_done();
         Ok(out)
     };
     if dense && !thorough {
@@ -100,7 +99,17 @@ pub fn scan(t: &Tools, f: &Path, p: &Probe, packets: &[Packet], tol: u8, thoroug
     run(false)
 }
 
-/// One change of shape, located to the exact frame.
+/// A part of the video with one shape, exact to the frame.
+#[derive(Clone, Copy, Debug)]
+pub struct Span {
+    pub start: i64,
+    /// First frame of the next part.
+    pub end: Option<i64>,
+    pub area: Rect,
+    odd: bool,
+}
+
+/// Something that reaches outside the main area, from its first to last frame.
 #[derive(Clone, Copy, Debug)]
 pub struct Change {
     pub first: i64,
@@ -108,16 +117,12 @@ pub struct Change {
     pub area: Rect,
 }
 
-/// A piece of the video that starts on a clean cut point. `changes` is empty
-/// for the pieces that only need the normal crop.
+/// A stretch of output video: copied as it is, or encoded with this filter.
 #[derive(Clone, Debug)]
 pub struct Piece {
     pub start: i64,
-    /// First timestamp of the next piece.
     pub end: Option<i64>,
-    pub changes: Vec<Change>,
-    /// Area that keeps everything visible in this piece.
-    pub all: Rect,
+    pub encode: Option<Vec<Change>>,
 }
 
 fn window(p: &Probe, from: Option<i64>, to: Option<i64>) -> (Args, String) {
@@ -140,77 +145,79 @@ fn window(p: &Probe, from: Option<i64>, to: Option<i64>) -> (Args, String) {
     (input, trim)
 }
 
-/// Turn the rough stretches from the scan into exact pieces.
-pub fn pieces(t: &Tools, f: &Path, p: &Probe, packets: &[Packet], lay: &Layout, tol: u8) -> Res<Vec<Piece>> {
-    let mut changes = Vec::new();
-    for s in &lay.stretches {
-        let (input, filter) = window(p, s.before, s.after);
-        let (mut found, mut seen): (Option<Change>, Vec<(i64, Rect)>) = (None, Vec::new());
-        t.gray_frames(f, p, input, &filter, |pts, px| {
-            let Some(a) = detect::picture_area(px, p.w, p.h, tol) else { return };
-            seen.push((pts, a));
-            if !a.within(&lay.main, detect::SLACK) {
-                let c = found.get_or_insert(Change { first: pts, last: pts, area: a });
-                c.last = pts;
-                c.area = c.area.union(a);
-            }
-        })?;
-        if let Some(mut c) = found {
-            for (pts, a) in seen {
-                if pts >= c.first && pts <= c.last {
-                    c.area = c.area.union(a);
-                }
-            }
-            changes.push(c);
-        } else {
+/// Find the exact frame where each run of samples turns into the next.
+pub fn spans(t: &Tools, f: &Path, p: &Probe, packets: &[Packet], lay: &Layout, look: Look) -> Res<Vec<Span>> {
+    let first = packets.iter().filter_map(|x| x.pts).min().unwrap_or(0);
+    let mut out = vec![Span { start: first, end: None, area: lay.runs[0].area, odd: lay.runs[0].odd }];
+    for (n, pair) in lay.runs.windows(2).enumerate() {
+        progress("Finding the exact frames", n as f64 / lay.runs.len() as f64);
+        let (a, b) = (pair[0], pair[1]);
+        let (input, filter) = window(p, Some(a.last), Some(b.first + 1));
+        let mut seen = Vec::new();
+        t.gray_frames(f, p, input, &filter, |pts, px| seen.push(look.sample(pts, px, p.w, p.h)))?;
+        if seen.len() < 2 {
             return Err("found a change of shape but could not locate it exactly; try --thorough".into());
         }
-    }
-    if changes.is_empty() {
-        return Ok(Vec::new());
+        let cut = turn(&seen, &a, &b);
+        out.last_mut().unwrap().end = Some(cut);
+        out.push(Span { start: cut, end: None, area: b.area, odd: b.odd });
     }
 
-    let pts: Vec<i64> = packets
-        .iter()
-        .map(|x| x.pts)
-        .collect::<Option<_>>()
-        .ok_or("this file has frames without timestamps, so only `--mode crop` works on it")?;
-    let cuts = clean_cuts(packets, &pts);
-    let first = *pts.iter().min().ok_or("no video packets")?;
-    let mut out: Vec<Piece> = Vec::new();
-    for c in changes {
-        let start = cuts.iter().copied().filter(|x| *x <= c.first).last().unwrap_or(first);
-        let end = cuts.iter().copied().find(|x| *x > c.last);
-        match out.last_mut() {
-            // Two changes with no clean cut between them share a piece.
-            Some(prev) if !prev.changes.is_empty() && prev.end.map_or(true, |e| e > start) => {
-                prev.end = end;
-                prev.changes.push(c);
-                continue;
+    // Too short to be a part of its own, and nothing is lost by saying so.
+    let brief = |s: &Span| s.end.map_or(p.start + p.dur, |e| p.secs(e)) - p.secs(s.start) < 1.0;
+    let mut tidy: Vec<Span> = Vec::new();
+    for s in out {
+        match tidy.last_mut() {
+            Some(l) if !l.odd && !s.odd && (l.area == s.area || (brief(&s) && (look.ignore || s.area.within(&l.area, detect::SLACK)))) => {
+                l.end = s.end
             }
-            Some(prev) if prev.end == Some(start) => {}
-            _ => {
-                let from = out.last().map_or(Some(first), |x| x.end);
-                if let Some(from) = from.filter(|x| *x < start) {
-                    out.push(Piece { start: from, end: Some(start), changes: vec![], all: lay.main });
-                }
-            }
+            _ => tidy.push(s),
         }
-        out.push(Piece { start, end, changes: vec![c], all: lay.main });
     }
-    if let Some(from) = out.last().and_then(|x| x.end) {
-        out.push(Piece { start: from, end: None, changes: vec![], all: lay.main });
+    if tidy.len() > 1 && look.ignore && brief(&tidy[0]) {
+        tidy[1].start = tidy[0].start;
+        tidy.remove(0);
     }
-    let frames = |x: &Piece| pts.iter().filter(|v| **v >= x.start && x.end.map_or(true, |e| **v < e)).count();
-    for x in out.iter_mut().filter(|x| !x.changes.is_empty()) {
-        let (a, b) = (x.start, x.end);
-        let changed: usize = x.changes.iter().map(|c| pts.iter().filter(|v| **v >= c.first && **v <= c.last).count()).sum();
-        let area = x.changes.iter().map(|c| c.area).reduce(Rect::union).unwrap();
-        debug_assert!(b.map_or(true, |b| b > a));
-        // Frames of the normal shape in here too? Then their picture has to fit as well.
-        x.all = if frames(x) > changed { area.union(lay.main) } else { area };
+    // For an unsteady part, look at every frame so nothing gets cut off.
+    for s in tidy.iter_mut().filter(|s| s.odd) {
+        let (input, filter) = window(p, Some(s.start), s.end);
+        let mut area = s.area;
+        t.gray_frames(f, p, input, &filter, |pts, px| {
+            if let Some(a) = look.sample(pts, px, p.w, p.h).area {
+                area = area.union(a);
+            }
+        })?;
+        s.area = area;
     }
-    Ok(out)
+    Ok(tidy)
+}
+
+/// First frame that belongs to `b`. While the picture is still moving from one
+/// shape to the other, those frames go to the smaller one, so that no bars show.
+fn turn(seen: &[Sample], a: &Run, b: &Run) -> i64 {
+    let after_last = |bad: &dyn Fn(&Sample) -> bool| {
+        seen.iter().rposition(bad).map_or(1, |i| (i + 1).min(seen.len() - 1))
+    };
+    let first = |bad: &dyn Fn(&Sample) -> bool| seen.iter().position(bad).unwrap_or(seen.len() - 1).max(1);
+    let size = |r: &Rect| r.w() * r.h();
+    let i = if b.odd {
+        first(&|s| s.area.map_or(false, |x| !x.within(&a.area, detect::SLACK)))
+    } else if a.odd || size(&b.area) > size(&a.area) {
+        after_last(&|s| !s.fits(&b.area))
+    } else {
+        first(&|s| !s.fits(&a.area))
+    };
+    seen[i].pts
+}
+
+/// Everything that reaches outside `main`.
+pub fn changes(spans: &[Span], main: &Rect, packets: &[Packet]) -> Vec<Change> {
+    let last = |end: Option<i64>| packets.iter().filter_map(|x| x.pts).filter(|x| end.map_or(true, |e| *x < e)).max().unwrap_or(0);
+    spans
+        .iter()
+        .filter(|s| !s.area.within(main, detect::SLACK))
+        .map(|s| Change { first: s.start, last: last(s.end), area: s.area })
+        .collect()
 }
 
 /// Keyframes where nothing before is shown after, or the other way round.
@@ -230,6 +237,25 @@ fn clean_cuts(packets: &[Packet], pts: &[i64]) -> Vec<i64> {
     out
 }
 
+/// Where the untouched video may be cut.
+#[derive(Clone, Debug, Default)]
+pub struct Cuts {
+    /// A copied piece may end before these.
+    ends: Vec<i64>,
+    /// A copied piece may begin at these.
+    starts: Vec<i64>,
+}
+
+pub fn cuts(t: &Tools, f: &Path, p: &Probe, packets: &[Packet]) -> Res<Cuts> {
+    let pts: Vec<i64> =
+        packets.iter().map(|x| x.pts).collect::<Option<_>>().ok_or("this file has frames without timestamps, so it can only be cropped as a whole")?;
+    let ends = clean_cuts(packets, &pts);
+    let hard = t.hard_starts(f, p)?;
+    let eps = (p.secs(1) / 2.0).max(1e-4);
+    let starts = ends.iter().copied().filter(|x| hard.iter().any(|h| (h - p.secs(*x)).abs() <= eps)).collect();
+    Ok(Cuts { ends, starts })
+}
+
 pub struct Job<'a> {
     pub t: &'a Tools,
     /// The file to read, which may be a working copy of `original`.
@@ -241,6 +267,7 @@ pub struct Job<'a> {
     pub hdr: Option<Header>,
     pub trim: usize,
     pub lossless: bool,
+    pub cuts: Cuts,
 }
 
 /// A name next to `out` that nobody uses yet.
@@ -271,7 +298,7 @@ pub fn working_copy(t: &Tools, src: &Path, out: &Path, dur: f64) -> Res<Temp> {
     };
     go(true).or_else(|_| {
         go(false)?;
-        println!("  Note: its subtitles cannot be kept.");
+        note("Its subtitles cannot be kept.");
         Ok::<_, String>(())
     })?;
     Ok(tmp)
@@ -281,7 +308,14 @@ pub fn working_copy(t: &Tools, src: &Path, out: &Path, dur: f64) -> Res<Temp> {
 pub struct Temp(pub PathBuf);
 impl Drop for Temp {
     fn drop(&mut self) {
-        let _ = if self.0.is_dir() { std::fs::remove_dir_all(&self.0) } else { std::fs::remove_file(&self.0) };
+        // Virus scanners and a just-stopped ffmpeg can hold a file for a moment.
+        for _ in 0..20 {
+            let _ = if self.0.is_dir() { std::fs::remove_dir_all(&self.0) } else { std::fs::remove_file(&self.0) };
+            if !self.0.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
     }
 }
 
@@ -305,9 +339,7 @@ impl Job<'_> {
     fn finish(&self, out: &Path, write: impl FnOnce(&Path) -> Res<()>) -> Res<()> {
         let tmp = Temp(temp_name(out));
         write(&tmp.0)?;
-        if let Ok(time) = std::fs::metadata(self.original).and_then(|m| m.modified()) {
-            let _ = std::fs::OpenOptions::new().write(true).open(&tmp.0).and_then(|f| f.set_modified(time));
-        }
+        self.keep_date(&tmp.0);
         place(&tmp.0, out)
     }
 
@@ -321,6 +353,13 @@ impl Job<'_> {
             a.extend(args!["-movflags", "use_metadata_tags"]);
         }
         a
+    }
+
+    /// Give the result the date of the original, so recordings stay in order.
+    fn keep_date(&self, f: &Path) {
+        if let Ok(time) = std::fs::metadata(self.original).and_then(|m| m.modified()) {
+            let _ = std::fs::OpenOptions::new().write(true).open(f).and_then(|f| f.set_modified(time));
+        }
     }
 
     fn check_size(&self, f: &Path, want: Rect) -> Res<()> {
@@ -370,10 +409,10 @@ impl Job<'_> {
         prev.map_or(self.p.secs(cut) - 1.0, |x| (self.p.secs(x) + self.p.secs(cut)) / 2.0)
     }
 
-    /// Packet filter that keeps only what belongs to `x`.
-    fn keep(&self, x: &Piece) -> String {
-        let from = if self.first() == x.start { "0".into() } else { format!("lt(pts*tb,{:.7})", self.edge(x.start)) };
-        let to = x.end.map_or("0".into(), |e| format!("gte(pts*tb,{:.7})", self.edge(e)));
+    /// Packet filter that keeps only what lies between two frames.
+    fn keep(&self, start: i64, end: Option<i64>) -> String {
+        let from = if self.first() >= start { "0".into() } else { format!("lt(pts*tb,{:.7})", self.edge(start)) };
+        let to = end.map_or("0".into(), |e| format!("gte(pts*tb,{:.7})", self.edge(e)));
         format!("noise=drop='{from}+{to}'")
     }
 
@@ -381,43 +420,121 @@ impl Job<'_> {
         self.packets.iter().filter_map(|x| x.pts).min().unwrap_or(0)
     }
 
-    /// One file per piece, each with its own crop, nothing re-encoded.
-    pub fn split(&self, pieces: &[Piece], out: &Path) -> Res<Vec<PathBuf>> {
-        let hdr = self.hdr()?;
-        if pieces.len() < 2 {
-            return Err("this video has no clean place to cut, so it cannot be split; use fit or crop".into());
+    /// Pieces for `fit`: encode around each change, copy the rest.
+    pub fn fit_pieces(&self, changes: &[Change]) -> Vec<Piece> {
+        let mut out: Vec<Piece> = Vec::new();
+        let mut at = Some(self.first());
+        for c in changes {
+            let Some(pos) = at else {
+                out.last_mut().unwrap().encode.as_mut().unwrap().push(*c);
+                continue;
+            };
+            let end = self.cuts.starts.iter().copied().find(|x| *x > c.last);
+            if c.first < pos {
+                unreachable!("changes are in order and pieces end after them");
+            }
+            let start = self.cuts.ends.iter().copied().filter(|x| *x <= c.first && *x >= pos).last().unwrap_or(pos);
+            if start > pos {
+                out.push(Piece { start: pos, end: Some(start), encode: None });
+            } else if let Some(prev) = out.last_mut().filter(|x| x.encode.is_some()) {
+                // Nothing to copy in between: one longer encoded piece.
+                prev.end = end;
+                prev.encode.as_mut().unwrap().push(*c);
+                at = end;
+                continue;
+            }
+            out.push(Piece { start, end, encode: Some(vec![*c]) });
+            at = end;
         }
+        if let Some(pos) = at {
+            out.push(Piece { start: pos, end: None, encode: None });
+        }
+        out
+    }
+
+    /// Pieces for one part of a split: copy from the first to the last clean
+    /// cut inside it and encode the few frames before and after.
+    pub fn part_pieces(&self, s: &Span) -> Vec<Piece> {
+        let inside = |x: &i64| *x >= s.start && s.end.map_or(true, |e| *x <= e);
+        let from = if s.start == self.first() { Some(s.start) } else { self.cuts.starts.iter().copied().find(|x| inside(x)) };
+        let to = match s.end {
+            None => None,
+            Some(e) => Some(self.cuts.ends.iter().copied().filter(|x| inside(x)).last().unwrap_or(e)),
+        };
+        let enc = |start, end| Piece { start, end, encode: Some(vec![]) };
+        match from {
+            Some(a) if to.map_or(true, |b| b > a) && !(s.end.is_some() && !self.cuts.ends.iter().any(|x| inside(x) && *x > a)) => {
+                let mut v = Vec::new();
+                if a > s.start {
+                    v.push(enc(s.start, Some(a)));
+                }
+                v.push(Piece { start: a, end: to, encode: None });
+                if to != s.end {
+                    v.push(enc(to.unwrap(), s.end));
+                }
+                v
+            }
+            _ => vec![enc(s.start, s.end)],
+        }
+    }
+
+    /// Seconds that get encoded again.
+    pub fn redone(&self, pieces: &[Piece]) -> f64 {
+        let end = |e: Option<i64>| e.map_or(self.p.start + self.p.dur, |e| self.p.secs(e));
+        pieces.iter().filter(|x| x.encode.is_some()).map(|x| end(x.end) - self.p.secs(x.start)).sum()
+    }
+
+    /// Move part borders to where the video can be cut without encoding. What
+    /// ends up on the wrong side stays fully visible, bars and all.
+    pub fn loose(&self, spans: &[Span]) -> Vec<Span> {
+        let mut out: Vec<Span> = vec![spans[0]];
+        for s in &spans[1..] {
+            let last = *out.last().unwrap();
+            let near = self.cuts.starts.iter().copied().filter(|x| *x > last.start).min_by_key(|x| (x - s.start).abs());
+            match near {
+                Some(x) => {
+                    out.last_mut().unwrap().end = Some(x);
+                    out.push(Span { start: x, ..*s });
+                }
+                None => out.last_mut().unwrap().area = last.area.union(s.area),
+            }
+        }
+        for o in &mut out {
+            for s in spans {
+                if o.end.map_or(true, |e| s.start < e) && s.end.map_or(true, |e| e > o.start) {
+                    o.area = o.area.union(s.area);
+                }
+            }
+        }
+        out.last_mut().unwrap().end = None;
+        out
+    }
+
+    /// One file per part, each with its own crop.
+    pub fn split(&self, spans: &[Span], out: &Path) -> Res<Vec<PathBuf>> {
+        self.hdr()?;
         let (stem, ext) = (out.file_stem().unwrap_or_default().to_string_lossy(), out.extension().unwrap_or_default().to_string_lossy());
-        let mut a = args!["-copyts", "-i", self.src];
         let mut files = Vec::new();
-        for (i, x) in pieces.iter().enumerate() {
-            let area = snap(x.all, self.p, Some(hdr), self.trim);
+        for (i, s) in spans.iter().enumerate() {
+            let area = snap(s.area, self.p, self.hdr.as_ref(), self.trim);
+            if area.w() < 16 || area.h() < 16 {
+                return Err("almost nothing would be left of the picture".into());
+            }
             let to = out.with_file_name(format!("{stem}.part{}.{ext}", i + 1));
             let tmp = Temp(temp_name(&to));
-            let keep = self.keep(x);
-            a.extend(args!["-map", "0:V:0"]);
-            a.extend(self.other_streams(0, out));
-            a.extend(args!["-map_chapters", "-1", "-c", "copy", "-bsf:v", format!("{keep},{}", hdr.filter(self.p, area)),
-                "-bsf:a", &keep, "-bsf:s", &keep, "-avoid_negative_ts", "make_zero", &tmp.0]);
-            files.push((tmp, to, area));
+            let label = format!("Part {} of {}", i + 1, spans.len());
+            self.assemble(&label, &self.part_pieces(s), area, Some((s.start, s.end)), &tmp.0)?;
+            files.push((tmp, to));
         }
-        self.t.run("Splitting", self.p.dur, a)?;
-        for ((tmp, _, area), x) in files.iter().zip(pieces) {
-            crate::patch::set_size(&tmp.0, (area.w(), area.h()))?;
-            self.check_size(&tmp.0, *area)?;
-            self.check_frames(&tmp.0, self.p.secs(x.start) - self.p.start, 0.0, *area)?;
+        for (tmp, to) in &files {
+            self.keep_date(&tmp.0);
+            place(&tmp.0, to)?;
         }
-        let mut done = Vec::new();
-        for (tmp, to, _) in files {
-            place(&tmp.0, &to)?;
-            done.push(to);
-        }
-        Ok(done)
+        Ok(files.into_iter().map(|x| x.1).collect())
     }
 
     /// Filter that crops to the main area and shrinks each change to fit into it.
-    fn fit_filter(&self, changes: &[Change]) -> String {
-        let m = self.main;
+    fn fit_filter(&self, changes: &[Change], m: Rect) -> String {
         let crop = |a: Rect| format!("crop={}:{}:{}:{}", a.w(), a.h(), a.l, a.t);
         if changes.is_empty() {
             return crop(m);
@@ -473,13 +590,17 @@ impl Job<'_> {
         a
     }
 
-    /// One file. The untouched parts are copied, only the pieces that contain a
-    /// change are encoded again, in the same codec and frame size.
-    pub fn fit(&self, pieces: &[Piece], out: &Path) -> Res<()> {
+    pub fn fit(&self, changes: &[Change], out: &Path) -> Res<()> {
+        self.finish(out, |tmp| self.assemble("Fitting", &self.fit_pieces(changes), self.main, None, tmp))
+    }
+
+    /// Build one file out of copied and encoded pieces, all showing `area`.
+    /// `only` limits sound and subtitles to a part of the video.
+    fn assemble(&self, label: &str, pieces: &[Piece], area: Rect, only: Option<(i64, Option<i64>)>, tmp: &Path) -> Res<()> {
         let hdr = self.hdr()?;
         let p = self.p;
-        let bsf = hdr.filter(p, self.main);
-        let dir = Temp(temp_name(out).with_extension("parts"));
+        let bsf = hdr.filter(p, area);
+        let dir = Temp(temp_name(tmp).with_extension("parts"));
         std::fs::create_dir(&dir.0).map_err(|e| format!("cannot write to {}: {e}", dir.0.display()))?;
 
         // MP4 parts keep both clocks (shown and decoded) of every frame exact.
@@ -488,6 +609,8 @@ impl Job<'_> {
             // hvc1 forbids changing headers mid-file, hev1 allows it.
             part.extend(args!["-tag:v", "hev1"]);
         }
+        // Encoded as a whole: a plain video with nothing special about it.
+        let plain = pieces.len() == 1 && pieces[0].encode.is_some();
         let mut copy = args!["-copyts", "-i", self.src];
         let mut list = String::from("ffconcat version 1.0\n");
         for (i, x) in pieces.iter().enumerate() {
@@ -499,80 +622,107 @@ impl Job<'_> {
                 // Hidden frames before the start of a trimmed clip do not count.
                 list += &format!("duration {:.6}\n", p.secs(e) - p.secs(x.start).max(p.start));
             }
-            if x.changes.is_empty() {
+            let Some(changes) = &x.encode else {
                 copy.extend(args!["-map", "0:V:0", "-c", "copy", "-bsf:v",
-                    format!("{},{}_mp4toannexb,dump_extra=freq=keyframe,{bsf}", self.keep(x), p.codec)]);
+                    format!("{},{}_mp4toannexb,dump_extra=freq=keyframe,{bsf}", self.keep(x.start, x.end), p.codec)]);
                 copy.extend(part.iter().cloned());
                 copy.push(file.into());
                 continue;
-            }
-            let (mut a, trim) = window(p, Some(x.start), x.end);
+            };
+            let (mut a, mut filter) = window(p, Some(x.start), x.end);
             a.splice(0..0, args!["-copyts", "-noautorotate", "-flags:v", "unaligned"]);
-            let full = format!("pad={}:{}:{}:{}", p.w, p.h, self.main.l, self.main.t);
-            a.extend(args!["-i", self.src, "-map", "0:V:0", "-vf", format!("{trim},{},{full}", self.fit_filter(&x.changes))]);
+            filter += &format!(",{}", self.fit_filter(changes, area));
+            if !plain {
+                filter += &format!(",pad={}:{}:{}:{}", p.w, p.h, area.l, area.t);
+            }
+            a.extend(args!["-i", self.src, "-map", "0:V:0", "-vf", filter]);
             a.extend(self.encoder(&p.codec, true));
-            // The encoder may pad the frame differently from the source, so ask
-            // for its own header rather than assuming.
             a.extend(args!["-bsf:v", "dump_extra=freq=keyframe"]);
             a.extend(part.iter().cloned());
             a.push(OsString::from(&file));
-            self.t.run("Re-encoding the changed part", f64::INFINITY, a)?;
+            self.t.run(label, f64::INFINITY, a)?;
+            if plain {
+                continue;
+            }
+            // The encoder may pad the frame differently from the source, so ask
+            // for its own header rather than assuming.
             let q = self.t.probe(&file)?;
             let h = header(self.t, &file, &q).ok_or("cannot read the re-encoded part")?;
             let cropped = dir.0.join(format!("{i}c.mp4"));
-            let mut a = args!["-copyts", "-i", &file, "-map", "0:v:0", "-c", "copy", "-bsf:v", h.filter(p, self.main)];
+            let mut a = args!["-copyts", "-i", &file, "-map", "0:v:0", "-c", "copy", "-bsf:v", h.filter(p, area)];
             a.extend(part.iter().cloned());
             a.push(OsString::from(&cropped));
-            self.t.run("Re-encoding the changed part", f64::INFINITY, a)?;
+            self.t.run(label, f64::INFINITY, a)?;
             std::fs::rename(&cropped, &file).map_err(|e| e.to_string())?;
         }
         if copy.len() > 3 {
-            self.t.run("Copying the untouched parts", p.dur, copy)?;
+            self.t.run(label, p.dur, copy)?;
         }
         let listing = dir.0.join("list.txt");
         std::fs::write(&listing, list).map_err(|e| e.to_string())?;
 
-        self.finish(out, |tmp| {
-            let mut a = args!["-itsoffset", format!("{:.6}", (p.secs(self.first()) - p.start).max(0.0))];
-            if p.rotation != 0.0 {
-                a.extend(args!["-display_rotation:v:0", format!("{}", p.rotation)]);
+        let (from, to) = only.unwrap_or((self.first(), None));
+        let whole = from == self.first();
+        // When this part starts and ends, counted from the start of the file.
+        let start = if whole { 0.0 } else { p.secs(from) - p.start };
+        let mut a = Args::new();
+        if whole {
+            a.extend(args!["-itsoffset", format!("{:.6}", (p.secs(from) - p.start).max(0.0))]);
+        }
+        if p.rotation != 0.0 {
+            a.extend(args!["-display_rotation:v:0", format!("{}", p.rotation)]);
+        }
+        a.extend(args!["-f", "concat", "-safe", "0", "-auto_convert", "0", "-i", &listing]);
+        let near = (start - 2.0).max(0.0);
+        if near > 0.0 {
+            a.extend(args!["-ss", format!("{near:.6}"), "-noaccurate_seek", "-itsoffset", format!("{:.6}", near - start)]);
+        } else if start > 0.0 {
+            a.extend(args!["-itsoffset", format!("{:.6}", -start)]);
+        }
+        a.extend(args!["-i", self.src, "-map", "0:v:0"]);
+        a.extend(self.other_streams(1, tmp));
+        a.extend(args!["-map_metadata", "1", "-map_metadata:s:v:0", "1:s:v:0", "-map_chapters", if only.is_some() { "-1" } else { "1" }, "-c", "copy"]);
+        if only.is_some() {
+            let low = if whole { "0".into() } else { "lt(pts*tb,0)".to_string() };
+            let high = to.map_or("0".into(), |e| format!("gte(pts*tb,{:.6})", p.secs(e) - p.start - start));
+            let keep = format!("noise=drop='{low}+{high}'");
+            a.extend(args!["-bsf:a", &keep, "-bsf:s", &keep]);
+        }
+        if p.codec == "hevc" && is_mp4(tmp) {
+            a.extend(args!["-tag:v", if plain { "hvc1" } else { "hev1" }]);
+        }
+        if is_mp4(tmp) {
+            // Trimmed clips start with hidden frames before zero; keep them there.
+            a.extend(args!["-avoid_negative_ts", if whole { "disabled" } else { "auto" }]);
+        }
+        a.push(OsString::from(tmp));
+        self.t.run(label, p.dur, a)?;
+        crate::patch::set_size(tmp, (area.w(), area.h()))?;
+        self.check_size(tmp, area)?;
+        self.check_times(tmp, from, to)?;
+        self.t.plays(tmp)?;
+        for x in pieces.iter().filter(|x| x.encode.is_none()) {
+            let a = p.secs(x.start) - p.start;
+            let b = x.end.map_or(p.dur, |e| p.secs(e) - p.start);
+            for at in [a, (a + b) / 2.0, (b - 0.5).max(a)] {
+                self.check_frames(tmp, at, at - start, area)?;
             }
-            a.extend(args!["-f", "concat", "-safe", "0", "-auto_convert", "0", "-i", &listing, "-i", self.src, "-map", "0:v:0"]);
-            a.extend(self.other_streams(1, out));
-            a.extend(args!["-map_metadata", "1", "-map_metadata:s:v:0", "1:s:v:0", "-map_chapters", "1", "-c", "copy"]);
-            if p.codec == "hevc" && is_mp4(out) {
-                a.extend(args!["-tag:v", "hev1"]);
-            }
-            if is_mp4(out) {
-                // Trimmed clips start with hidden frames before zero; keep them there.
-                a.extend(args!["-avoid_negative_ts", "disabled"]);
-            }
-            a.push(OsString::from(tmp));
-            self.t.run("Joining", p.dur, a)?;
-            crate::patch::set_size(tmp, (self.main.w(), self.main.h()))?;
-            self.check_size(tmp, self.main)?;
-            self.check_times(tmp)?;
-            for x in pieces.iter().filter(|x| x.changes.is_empty()) {
-                let start = p.secs(x.start) - p.start;
-                let end = x.end.map_or(p.dur, |e| p.secs(e) - p.start);
-                for at in [start, (start + end) / 2.0, (end - 0.5).max(start)] {
-                    self.check_frames(tmp, at, at, self.main)?;
-                }
-            }
-            Ok(())
-        })
+        }
+        Ok(())
     }
 
     /// Every frame must still be there and be shown at the same moment.
-    fn check_times(&self, f: &Path) -> Res<()> {
+    fn check_times(&self, f: &Path, from: i64, to: Option<i64>) -> Res<()> {
         let o = self.t.probe(f)?;
-        let times = |p: &Probe, list: &[Packet]| {
-            let mut v: Vec<f64> = list.iter().filter_map(|x| x.pts).map(|x| p.secs(x) - p.start).collect();
+        let sorted = |mut v: Vec<f64>| {
             v.sort_by(f64::total_cmp);
             v
         };
-        let (a, b) = (times(self.p, self.packets), times(&o, &self.t.packets(f)?));
-        if a.len() != b.len() {
+        let base = if from == self.first() { self.p.start } else { self.p.secs(from) };
+        let want = self.packets.iter().filter_map(|x| x.pts).filter(|x| *x >= from && to.map_or(true, |e| *x < e));
+        let a = sorted(want.map(|x| self.p.secs(x) - base).collect());
+        let b = sorted(self.t.packets(f)?.iter().filter_map(|x| x.pts).map(|x| o.secs(x) - o.start).collect());
+        if a.len() != b.len() || a.is_empty() {
             return Err(format!("check failed: {} frames in, {} frames out", a.len(), b.len()));
         }
         // Compare the shape of the timeline; the file start may shift by an audio frame.
@@ -594,12 +744,12 @@ impl Job<'_> {
             if self.lossless {
                 return Err(format!("cannot keep {} pixels exactly, so --lossless is not possible here", self.p.pix_fmt));
             }
-            println!("  Note: {} pixels are converted to a common format.", self.p.pix_fmt);
+            note(&format!("{} pixels are converted to a common format.", self.p.pix_fmt));
         }
         self.finish(out, |tmp| {
             let mut a = args!["-copyts", "-noautorotate", "-flags:v", "unaligned", "-i", self.src, "-map", "0:V:0"];
             a.extend(self.other_streams(0, out));
-            a.extend(args!["-c", "copy", "-vf", self.fit_filter(changes)]);
+            a.extend(args!["-c", "copy", "-vf", self.fit_filter(changes, self.main)]);
             a.extend(self.encoder(codec, false));
             if codec == "hevc" && is_mp4(out) {
                 a.extend(args!["-tag:v", "hvc1"]);

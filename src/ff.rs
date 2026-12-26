@@ -1,6 +1,6 @@
 //! Everything that talks to ffmpeg / ffprobe.
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -24,6 +24,16 @@ pub fn find_tools() -> Option<Tools> {
     }
     if let Some(path) = std::env::var_os("PATH") {
         dirs.extend(std::env::split_paths(&path));
+    }
+    // Programs opened from a desktop often get a shorter PATH than a terminal.
+    if cfg!(windows) {
+        for k in ["LOCALAPPDATA", "ProgramFiles"] {
+            if let Some(d) = std::env::var_os(k).map(PathBuf::from) {
+                dirs.push(d.join(if k == "ProgramFiles" { "WinGet\\Links" } else { "Microsoft\\WinGet\\Links" }));
+            }
+        }
+    } else {
+        dirs.extend(["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin", "/usr/bin"].map(PathBuf::from));
     }
     dirs.into_iter()
         .map(|d| Tools { ffmpeg: d.join(exe("ffmpeg")), ffprobe: d.join(exe("ffprobe")) })
@@ -80,7 +90,7 @@ fn last_line(s: &str) -> String {
 
 impl Tools {
     fn output(&self, bin: &Path, args: Args) -> Res<(String, String)> {
-        let o = Command::new(bin)
+        let o = command(bin)
             .args(args)
             .stdin(Stdio::null())
             .output()
@@ -194,7 +204,7 @@ impl Tools {
         mut cb: impl FnMut(i64, &[u8]),
     ) -> Res<()> {
         let sep = if filter.is_empty() { "" } else { "," };
-        let mut child = Command::new(&self.ffmpeg)
+        let mut child = command(&self.ffmpeg)
             .args(["-hide_banner", "-nostats", "-noautorotate", "-flags:v", "unaligned", "-copyts"])
             .args(input)
             .arg("-i")
@@ -229,6 +239,11 @@ impl Tools {
         let mut out = child.stdout.take().unwrap();
         let mut buf = vec![0u8; p.w * p.h];
         while out.read_exact(&mut buf).is_ok() {
+            if stopped() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(STOPPED.into());
+            }
             match rx.recv() {
                 Ok((_, false)) => {
                     let _ = child.kill();
@@ -252,7 +267,7 @@ impl Tools {
 
     /// Run ffmpeg to write files, showing a percentage.
     pub fn run(&self, label: &str, dur: f64, args: Args) -> Res<()> {
-        let mut child = Command::new(&self.ffmpeg)
+        let mut child = command(&self.ffmpeg)
             .args(["-hide_banner", "-v", "error", "-nostats", "-progress", "pipe:1", "-y"])
             .args(args)
             .stdin(Stdio::null())
@@ -266,15 +281,62 @@ impl Tools {
             let _ = err.read_to_end(&mut b);
             String::from_utf8_lossy(&b).into_owned()
         });
+        progress(label, if dur.is_finite() { 0.0 } else { f64::NAN });
         for l in BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {
+            if stopped() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(STOPPED.into());
+            }
             if let Some(us) = l.strip_prefix("out_time_us=").and_then(|v| v.parse::<f64>().ok()) {
                 progress(label, if dur.is_finite() { us / 1e6 / dur } else { f64::NAN });
             }
         }
         let ok = child.wait().map_err(|e| e.to_string())?.success();
-        progress_done();
         let log = log.join().unwrap_or_default();
         if ok { Ok(()) } else { Err(last_line(&log)) }
+    }
+
+    /// Times (in seconds) of frames a player can start on with nothing before
+    /// them. Containers also mark softer keyframes, which strict players show
+    /// as a green picture.
+    pub fn hard_starts(&self, f: &Path, p: &Probe) -> Res<Vec<f64>> {
+        let kinds = if p.codec == "h264" { "5" } else { "16-21" };
+        let (out, _) = self.output(
+            &self.ffmpeg,
+            args!["-v", "error", "-copyts", "-i", f, "-map", "0:V:0", "-c", "copy", "-bsf:v",
+                format!("{}_mp4toannexb,filter_units=pass_types={kinds}", p.codec), "-f", "framecrc", "-"],
+        )?;
+        let mut tb = p.tb;
+        let mut v = Vec::new();
+        for l in out.lines() {
+            if let Some((a, b)) = l.strip_prefix("#tb 0:").and_then(|x| x.trim().split_once('/')) {
+                tb = (a.parse().unwrap_or(tb.0), b.parse().unwrap_or(tb.1));
+            } else if !l.starts_with('#') {
+                let c: Vec<&str> = l.split(',').map(str::trim).collect();
+                if c.len() > 4 && c[4] != "0" {
+                    v.extend(c[2].parse::<i64>().ok().map(|x| x as f64 * tb.0 as f64 / tb.1 as f64));
+                }
+            }
+        }
+        Ok(v)
+    }
+
+    /// Decode the first seconds and insist there is not a single complaint.
+    pub fn plays(&self, f: &Path) -> Res<()> {
+        let (_, err) = self.output(&self.ffmpeg, args!["-v", "error", "-i", f, "-map", "0:V:0", "-t", "20", "-f", "null", "-"])?;
+        if err.trim().is_empty() { Ok(()) } else { Err(format!("check failed: the result does not play cleanly: {}", last_line(&err))) }
+    }
+
+    /// One small RGB picture, for the preview.
+    pub fn picture(&self, f: &Path, at: f64, w: usize, h: usize) -> Res<Vec<u8>> {
+        let o = command(&self.ffmpeg)
+            .args(args!["-v", "error", "-noautorotate", "-ss", format!("{:.3}", at.max(0.0)), "-i", f, "-map", "0:V:0", "-frames:v", "1",
+                "-vf", format!("scale={w}:{h}"), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| e.to_string())?;
+        if o.stdout.len() == w * h * 3 { Ok(o.stdout) } else { Err("no picture".into()) }
     }
 
     /// Checksums of decoded frames; `at` is seconds from the start of the file.
@@ -292,22 +354,54 @@ impl Tools {
     }
 }
 
-fn tty() -> bool {
-    use std::io::IsTerminal;
-    std::io::stderr().is_terminal()
-}
-
-pub fn progress(label: &str, frac: f64) {
-    if tty() {
-        // Not a number: length unknown, show the label alone.
-        let pct = if frac.is_finite() { format!("{:3.0}%", frac.clamp(0.0, 1.0) * 100.0) } else { "...".into() };
-        eprint!("\r  {label} {pct} ");
-        let _ = std::io::stderr().flush();
+/// What the current thread's work reports to, and how to stop it.
+pub trait Watch {
+    /// A step got this far (0 to 1), or an unknown distance.
+    fn progress(&self, step: &str, part: Option<f64>);
+    fn note(&self, text: &str);
+    fn stopped(&self) -> bool {
+        false
     }
 }
 
-pub fn progress_done() {
-    if tty() {
-        eprint!("\r{:60}\r", "");
+thread_local! {
+    static WATCH: std::cell::RefCell<Option<Box<dyn Watch>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub fn watch(w: Box<dyn Watch>) {
+    WATCH.with(|x| *x.borrow_mut() = Some(w));
+}
+
+pub fn progress(step: &str, part: f64) {
+    WATCH.with(|x| {
+        if let Some(w) = &*x.borrow() {
+            w.progress(step, part.is_finite().then(|| part.clamp(0.0, 1.0)));
+        }
+    });
+}
+
+pub fn note(text: &str) {
+    WATCH.with(|x| {
+        if let Some(w) = &*x.borrow() {
+            w.note(text);
+        }
+    });
+}
+
+fn stopped() -> bool {
+    WATCH.with(|x| x.borrow().as_ref().map_or(false, |w| w.stopped()))
+}
+
+pub const STOPPED: &str = "stopped";
+
+/// Without this, every ffmpeg call from the window would flash a console.
+fn command(bin: &Path) -> Command {
+    #[allow(unused_mut)]
+    let mut c = Command::new(bin);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
+    c
 }

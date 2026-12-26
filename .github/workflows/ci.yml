@@ -12,17 +12,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: windows-latest, target: x86_64-pc-windows-msvc, name: barless-windows-x64.exe }
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, name: barless-linux-x64 }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, name: barless-linux-arm64 }
-          - { os: macos-latest, target: aarch64-apple-darwin, name: barless-macos-arm64 }
-          - { os: macos-latest, target: x86_64-apple-darwin, name: barless-macos-x64 }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, name: windows-x64 }
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, cli: x86_64-unknown-linux-musl, name: linux-x64 }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, cli: aarch64-unknown-linux-musl, name: linux-arm64 }
+          - { os: macos-latest, target: aarch64-apple-darwin, name: macos-arm64 }
+          - { os: macos-latest, target: x86_64-apple-darwin, name: macos-x64 }
     runs-on: ${{ matrix.os }}
     defaults:
       run:
         shell: bash
     env:
       RUSTFLAGS: ${{ matrix.os == 'windows-latest' && '-C target-feature=+crt-static' || '' }}
+      CLI: ${{ matrix.cli || matrix.target }}
     steps:
       - uses: actions/checkout@v4
       - name: Install ffmpeg
@@ -32,14 +33,37 @@ jobs:
             macOS) brew install ffmpeg ;;
             Windows) choco install ffmpeg -y --no-progress ;;
           esac
-      - run: rustup target add ${{ matrix.target }}
-      - run: cargo test --release --locked --target ${{ matrix.target }}
-      - run: cargo build --release --locked --target ${{ matrix.target }}
-      - run: |
+      - run: rustup update stable && rustup default stable && rustup target add ${{ matrix.target }} $CLI
+      - name: Test
+        run: cargo test --profile quick --locked --no-default-features --target $CLI
+      - name: Build command line
+        run: cargo build --release --locked --no-default-features --bin barless-cli --target $CLI
+      - name: Build window
+        run: cargo build --release --locked --bin barless --target ${{ matrix.target }}
+      - name: Package
+        run: |
           mkdir dist
-          src=target/${{ matrix.target }}/release/barless
-          [ "$RUNNER_OS" = Windows ] && src=$src.exe
-          cp "$src" dist/${{ matrix.name }}
+          n=${{ matrix.name }}
+          gui=target/${{ matrix.target }}/release/barless
+          cli=target/$CLI/release/barless-cli
+          case "$RUNNER_OS" in
+            Windows)
+              cp $gui.exe dist/barless-$n.exe
+              cp $cli.exe dist/barless-cli-$n.exe ;;
+            Linux)
+              cp $gui dist/barless-$n
+              cp $cli dist/barless-cli-$n ;;
+            macOS)
+              app=barless.app/Contents
+              mkdir -p $app/MacOS
+              cp $gui $app/MacOS/barless
+              v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+              sed "s/VERSION/$v/" packaging/Info.plist > $app/Info.plist
+              codesign --force --sign - barless.app
+              ditto -c -k --keepParent barless.app dist/barless-$n.zip
+              cp $cli dist/barless-cli-$n ;;
+          esac
+          ls -l dist
       - uses: actions/upload-artifact@v4
         with: { name: "${{ matrix.name }}", path: dist/* }
   release:

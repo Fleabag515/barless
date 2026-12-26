@@ -44,7 +44,7 @@ fn make(f: &Path, graph: &str, secs: f64, enc: &[&str]) {
 }
 
 fn barless(args: &[&str], f: &Path) -> (i32, String) {
-    let o = Command::new(env!("CARGO_BIN_EXE_barless")).args(args).arg(f).output().unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_barless-cli")).args(args).arg(f).output().unwrap();
     let text = String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
     println!("{text}");
     (o.status.code().unwrap(), text)
@@ -276,8 +276,8 @@ fn ts_with_rare_keyframes_keeps_the_wide_part() {
     rotating(&src, 5.0, 7.0, 10.0, &e);
     let (code, text) = barless(&["--scan"], &src);
     assert!(code == 0 && text.contains("00:05.0 to 00:07.0"), "{text}");
-    let (code, text) = barless(&["--mode", "split"], &src);
-    assert!(code == 1 && text.contains("no clean place"), "{text}");
+    let (code, text) = barless(&["--mode", "split", "--keyframe-cuts"], &src);
+    assert!(code == 1 && text.contains("no place to cut"), "{text}");
     let (code, text) = barless(&["--mode", "fit"], &src);
     assert!(code == 0 && text.contains("all of it re-encoded"), "{text}");
     assert_eq!(d.files().len(), 2, "{:?}", d.files());
@@ -359,4 +359,59 @@ fn fit_clip_trimmed_without_reencoding() {
     assert!(v[0] < -0.1 && v.iter().zip(&w).all(|(x, y)| (x - y).abs() < 0.003), "{} {}", v[0], w[0]);
     let (o, s) = (sums(&out, "null"), sums(&src, "crop=404:720:438:0:exact=1"));
     assert!(o.len() == s.len() && o[..30] == s[..30] && o[140..] == s[140..]);
+}
+
+/// Tall and wide in turns, with the shape changing far from any keyframe.
+#[test]
+fn split_cuts_on_the_exact_frame() {
+    for (name, enc) in [("exact264", X264), ("exact265", X265)] {
+        let d = Dir::new(name);
+        let src = d.0.join("a.mkv");
+        let tall = |s: f64| format!("testsrc2=s=404x720:r=30:d={s},pad=1280:720:438:0,setsar=1");
+        let wide = |s: f64| format!("testsrc2=s=1280x720:r=30:d={s},setsar=1");
+        let g = format!("{}[a];{}[b];{}[c];{}[d];[a][b][c][d]concat=n=4[v]", tall(4.5), wide(4.0), tall(1.2), wide(3.3));
+        let mut e = enc.to_vec();
+        if enc == X264 {
+            e.extend(["-g", "50", "-sc_threshold", "0", "-bf", "3"]);
+        }
+        make(&src, &g, 13.0, &e);
+        let (code, text) = barless(&["--mode", "split"], &src);
+        assert_eq!(code, 0, "{text}");
+        assert_eq!(d.files().len(), 5, "{:?}", d.files());
+        let part = |n: usize| d.0.join(format!("a.cropped.part{n}.mkv"));
+        let (t, w) = (sums(&src, "crop=404:720:438:0:exact=1"), sums(&src, "null"));
+        let mut at = 0;
+        for (n, len) in [(1, 135), (2, 120), (3, 36), (4, 99)] {
+            let got = sums(&part(n), "null");
+            assert_eq!(got.len(), len, "part {n}");
+            let want = if n % 2 == 1 { &t[at..at + len] } else { &w[at..at + len] };
+            let same = got.iter().zip(want).filter(|(a, b)| a == b).count();
+            println!("part {n}: {same} of {len} untouched");
+            assert_eq!(show(&part(n), "stream=width"), if n % 2 == 1 { "404" } else { "1280" });
+            if n < 3 {
+                assert!(same >= 30, "part {n}: only {same} of {len} untouched");
+            }
+            let (v, a) = (times(&part(n), "v:0"), times(&part(n), "a:0"));
+            assert!((v[0] - a[0]).abs() < 0.05, "part {n}: {} {}", v[0], a[0]);
+            assert!((v[len - 1] - a[a.len() - 1]).abs() < 0.08, "part {n}");
+            at += len;
+        }
+    }
+}
+
+/// A call window: camera in the middle, sometimes a title bar or a button.
+#[test]
+fn overlays_can_be_ignored() {
+    let d = Dir::new("call");
+    let src = d.0.join("a.mkv");
+    let g = "testsrc2=s=640x480:r=30:d=14[c];color=black:s=1280x720:r=30:d=14[k];[k][c]overlay=320:120,\
+        drawbox=0:0:1280:24:0x303338:t=fill:enable='between(t,3,5.2)',drawbox=12:8:90:8:white:t=fill:enable='between(t,3,5.2)',\
+        drawbox=620:640:44:44:red:t=fill:enable='between(t,8,9)',drawbox=632:656:20:8:white:t=fill:enable='between(t,8,9)'[v]";
+    make(&src, g, 14.0, X264);
+    let (_, text) = barless(&["--scan"], &src);
+    assert!(text.contains("changes shape"), "{text}");
+    let (code, text) = barless(&["--ignore-overlays"], &src);
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(d.files().len(), 2, "{:?}", d.files());
+    assert!(sums(&d.0.join("a.cropped.mkv"), "null") == sums(&src, "crop=640:480:320:120:exact=1"));
 }
