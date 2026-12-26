@@ -19,12 +19,37 @@ The original is never changed. You get `name.cropped.mp4` next to it.
    | macOS | `brew install ffmpeg` |
    | Debian, Ubuntu, Mint | `sudo apt install ffmpeg` |
 
-2. Get barless: `cargo install --path .` in this folder, or take the ready-made
-   file for your system from the Releases page.
+2. Get barless:
+
+   **Windows:** download [barless-windows-x64.exe](https://github.com/Fleabag515/barless/releases/latest/download/barless-windows-x64.exe).
+
+   **Mac or Linux:** paste the line for your computer into a terminal.
+
+   Mac with Apple chip:
+
+       curl -fL --create-dirs -o ~/.local/bin/barless https://github.com/Fleabag515/barless/releases/latest/download/barless-macos-arm64 && chmod +x ~/.local/bin/barless
+
+   Mac with Intel chip:
+
+       curl -fL --create-dirs -o ~/.local/bin/barless https://github.com/Fleabag515/barless/releases/latest/download/barless-macos-x64 && chmod +x ~/.local/bin/barless
+
+   Linux:
+
+       curl -fL --create-dirs -o ~/.local/bin/barless https://github.com/Fleabag515/barless/releases/latest/download/barless-linux-x64 && chmod +x ~/.local/bin/barless
+
+   Linux on ARM, such as a Raspberry Pi with a 64-bit system:
+
+       curl -fL --create-dirs -o ~/.local/bin/barless https://github.com/Fleabag515/barless/releases/latest/download/barless-linux-arm64 && chmod +x ~/.local/bin/barless
+
+   Then run `~/.local/bin/barless`, or just `barless` if that folder is on your PATH.
+
+The programs are not signed. Windows may warn about an unknown publisher; the
+checksums are in `SHA256SUMS` on the release page, and you can build it yourself
+with `cargo install --path .`.
 
 ## Use
 
-- **Windows:** drag videos or folders onto `barless.exe`.
+- **Windows:** drag videos or folders onto the program.
 - **Anywhere:** run `barless`, drop a file into the terminal, press Enter.
 - **Scripts:** `barless --mode fit recordings/`
 
