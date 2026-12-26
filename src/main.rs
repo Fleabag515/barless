@@ -118,7 +118,7 @@ fn parse(args: impl Iterator<Item = std::ffi::OsString>) -> Res<Opts> {
                 let v = value()?.to_string_lossy().into_owned();
                 let n: Vec<usize> = v.split(':').filter_map(|x| x.parse().ok()).collect();
                 match n[..] {
-                    [w, h, x, y] if w > 0 && h > 0 && v.split(':').count() == 4 => o.rect = Some(Rect { l: x, t: y, r: x + w, b: y + h }),
+                    [w, h, x, y] if w > 0 && h > 0 && v.split(':').count() == 4 => o.rect = Some(Rect { l: x, t: y, r: x.saturating_add(w), b: y.saturating_add(h) }),
                     _ => return Err("--rect needs W:H:X:Y, for example 608:1080:656:0".into()),
                 }
             }
@@ -166,7 +166,8 @@ fn expand(files: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for f in files {
         if !f.is_dir() {
-            out.push(f);
+            // A name like "-x.mp4" would look like an option to ffmpeg.
+            out.push(if f.to_string_lossy().starts_with('-') { Path::new(".").join(f) } else { f });
             continue;
         }
         let mut v: Vec<PathBuf> = std::fs::read_dir(&f)
@@ -196,9 +197,16 @@ fn target(src: &Path, dir: Option<&Path>, reencode: bool) -> PathBuf {
     };
     let stem = src.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     let dir = dir.map(Path::to_path_buf).unwrap_or_else(|| src.parent().unwrap_or(Path::new("")).to_path_buf());
+    let names: Vec<String> = std::fs::read_dir(if dir.as_os_str().is_empty() { Path::new(".") } else { &dir })
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_lowercase())
+        .collect();
+    let taken = |start: &str| names.iter().any(|n| n.starts_with(&start.to_lowercase()));
     (1..)
         .map(|n| dir.join(if n == 1 { format!("{stem}.cropped.{ext}") } else { format!("{stem}.cropped-{n}.{ext}") }))
-        .find(|p| !p.exists() && !p.with_file_name(format!("{}.part1.{ext}", p.file_stem().unwrap().to_string_lossy())).exists())
+        .find(|p| !p.exists() && !taken(&format!("{}.part", p.file_stem().unwrap().to_string_lossy())))
         .unwrap()
 }
 
@@ -214,13 +222,30 @@ fn process(t: &Tools, f: &Path, o: &Opts) -> Res<Outcome> {
     if !f.is_file() {
         return Err("no such file".into());
     }
-    let p = t.probe(f)?;
+    if let Some(d) = o.out.as_ref().filter(|_| !o.scan) {
+        std::fs::create_dir_all(d).map_err(|e| format!("cannot create {}: {e}", d.display()))?;
+    }
+    let original = f;
+    let mut p = t.probe(f)?;
+    let copy;
+    let f = if p.seekable {
+        f
+    } else {
+        let out = target(f, o.out.as_deref().filter(|_| !o.scan), false);
+        copy = crop::working_copy(t, f, &out, p.dur)?;
+        p = t.probe(&copy.0)?;
+        copy.0.as_path()
+    };
     let packets = t.packets(f)?;
     let hdr = crop::header(t, f, &p);
     let dims = |w: usize, h: usize| if p.rotated { format!("{h}x{w}") } else { format!("{w}x{h}") };
 
     let lay = match o.rect {
-        Some(r) if r.r <= p.w && r.b <= p.h => detect::Layout { main: r, stretches: vec![] },
+        Some(r) if r.r <= p.w && r.b <= p.h => {
+            // Still look through it once: a change of resolution must not slip by.
+            crop::scan(t, f, &p, &packets, o.tol, false)?;
+            detect::Layout { main: r, stretches: vec![] }
+        }
         Some(_) => return Err(format!("--rect does not fit inside {}x{}", p.w, p.h)),
         None => {
             let samples = crop::scan(t, f, &p, &packets, o.tol, o.thorough)?;
@@ -277,30 +302,38 @@ fn process(t: &Tools, f: &Path, o: &Opts) -> Res<Outcome> {
         return Ok(Outcome::Done);
     }
 
+    let redo: f64 = pieces
+        .iter()
+        .filter(|x| !x.changes.is_empty())
+        .map(|x| x.end.map_or(p.start + p.dur, |e| p.secs(e)) - p.secs(x.start))
+        .sum();
+    let untouched = pieces.iter().any(|x| x.changes.is_empty());
+    let cost = if untouched {
+        format!("{redo:.0} s re-encoded, the rest untouched")
+    } else {
+        "all of it re-encoded, it has no clean place to cut".to_string()
+    };
     let mut mode = if changes.is_empty() { Mode::Crop } else { o.mode };
     if mode == Mode::Ask {
         if !interactive() {
             println!("  Choose with --mode fit, split or crop.");
             return Ok(Outcome::Undecided);
         }
-        let redo: f64 = pieces
-            .iter()
-            .filter(|x| !x.changes.is_empty())
-            .map(|x| x.end.map_or(p.start + p.dur, |e| p.secs(e)) - p.secs(x.start))
-            .sum();
         println!();
         if reencode {
             println!("  1  fit    one file, those parts shrunk to fit inside");
         } else {
-            println!("  1  fit    one file, those parts shrunk to fit ({redo:.0} s re-encoded, the rest untouched)");
-            println!("  2  split  {} files, each cropped its own way (fully lossless)", pieces.len());
+            println!("  1  fit    one file, those parts shrunk to fit ({cost})");
+            if pieces.len() > 1 {
+                println!("  2  split  {} files, each cropped its own way (fully lossless)", pieces.len());
+            }
         }
         println!("  3  crop   one file, those parts lose their edges{}", if reencode { "" } else { " (fully lossless)" });
         println!("  4  skip   do nothing");
         while mode == Mode::Ask {
             mode = match ask("  Which one? [1] ").as_str() {
                 "" | "1" | "fit" => Mode::Fit,
-                "2" | "split" if !reencode => Mode::Split,
+                "2" | "split" if !reencode && pieces.len() > 1 => Mode::Split,
                 "3" | "crop" => Mode::Crop,
                 "4" | "skip" => Mode::Skip,
                 _ => Mode::Ask,
@@ -315,16 +348,16 @@ fn process(t: &Tools, f: &Path, o: &Opts) -> Res<Outcome> {
         return Err("--mode split works without re-encoding only; use fit or crop".into());
     }
 
-    if let Some(d) = &o.out {
-        std::fs::create_dir_all(d).map_err(|e| format!("cannot create {}: {e}", d.display()))?;
-    }
-    let out = target(f, o.out.as_deref(), reencode);
-    let job = crop::Job { t, src: f, p: &p, packets: &packets, main, hdr, trim: o.trim, lossless: o.lossless };
+    let out = target(original, o.out.as_deref(), reencode);
+    let job = crop::Job { t, src: f, original, p: &p, packets: &packets, main, hdr, trim: o.trim, lossless: o.lossless };
     let mut files = vec![out.clone()];
+    let how_fit;
     let how = match (reencode, mode) {
         (true, m) => {
             job.reencode(if m == Mode::Fit { &changes } else { &[] }, &out)?;
-            if o.lossless { "re-encoded, mathematically lossless" } else { "re-encoded at very high quality" }
+            if o.lossless && m == Mode::Fit && !changes.is_empty() {
+                "re-encoded, lossless except the shrunk parts"
+            } else if o.lossless { "re-encoded, mathematically lossless" } else { "re-encoded at very high quality" }
         }
         (_, Mode::Split) => {
             files = job.split(&pieces, &out)?;
@@ -332,7 +365,8 @@ fn process(t: &Tools, f: &Path, o: &Opts) -> Res<Outcome> {
         }
         (_, Mode::Fit) => {
             job.fit(&pieces, &out)?;
-            "only the changed part was re-encoded, checked"
+            how_fit = format!("{cost}, checked");
+            &how_fit
         }
         _ => {
             job.crop(&out)?;

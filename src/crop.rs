@@ -65,7 +65,7 @@ impl Header {
 pub fn snap(a: Rect, p: &Probe, hdr: Option<&Header>, trim: usize) -> Rect {
     let (ux, uy) = hdr.map_or((2, if p.interlaced { 4 } else { 2 }), |h| h.unit);
     let lo = |v: usize, u: usize| if v < 2 { 0 } else { (v + trim).div_ceil(u) * u };
-    let hi = |v: usize, max: usize, u: usize| max - lo(max - v, u);
+    let hi = |v: usize, max: usize, u: usize| max.saturating_sub(lo(max - v, u));
     Rect { l: lo(a.l, ux), t: lo(a.t, uy), r: hi(a.r, p.w, ux), b: hi(a.b, p.h, uy) }
 }
 
@@ -127,7 +127,7 @@ fn window(p: &Probe, from: Option<i64>, to: Option<i64>) -> (Args, String) {
     match from {
         Some(x) => {
             let rel = p.secs(x) - p.start - 1.0;
-            if rel > 0.0 {
+            if rel > 0.0 && p.seekable {
                 input = args!["-noaccurate_seek", "-ss", format!("{rel:.6}")];
             }
             trim += &format!("{:.7}", p.secs(x) - eps);
@@ -162,6 +162,8 @@ pub fn pieces(t: &Tools, f: &Path, p: &Probe, packets: &[Packet], lay: &Layout, 
                 }
             }
             changes.push(c);
+        } else {
+            return Err("found a change of shape but could not locate it exactly; try --thorough".into());
         }
     }
     if changes.is_empty() {
@@ -230,7 +232,9 @@ fn clean_cuts(packets: &[Packet], pts: &[i64]) -> Vec<i64> {
 
 pub struct Job<'a> {
     pub t: &'a Tools,
+    /// The file to read, which may be a working copy of `original`.
     pub src: &'a Path,
+    pub original: &'a Path,
     pub p: &'a Probe,
     pub packets: &'a [Packet],
     pub main: Rect,
@@ -239,12 +243,53 @@ pub struct Job<'a> {
     pub lossless: bool,
 }
 
+/// A name next to `out` that nobody uses yet.
+fn temp_name(out: &Path) -> PathBuf {
+    let name = out.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let id = std::process::id();
+    (0..).map(|n| out.with_file_name(format!("unfinished.{id}-{n}.{name}"))).find(|p| !p.exists()).unwrap()
+}
+
+/// Move into place, but never over something that is already there.
+fn place(tmp: &Path, out: &Path) -> Res<()> {
+    if out.exists() {
+        return Err(format!("{} appeared while working, not overwriting it", out.display()));
+    }
+    std::fs::rename(tmp, out).map_err(|e| format!("cannot write {}: {e}", out.display()))
+}
+
+/// Copy a stream-like file (TS, AVI, ...) into MKV, where seeking is exact.
+pub fn working_copy(t: &Tools, src: &Path, out: &Path, dur: f64) -> Res<Temp> {
+    let tmp = Temp(temp_name(&out.with_extension("mkv")));
+    let go = |subs: bool| {
+        let mut a = args!["-fflags", "+genpts", "-i", src, "-map", "0:V:0", "-map", "0:a?"];
+        if subs {
+            a.extend(args!["-map", "0:s?"]);
+        }
+        a.extend(args!["-c", "copy", &tmp.0]);
+        t.run("Preparing", dur, a)
+    };
+    go(true).or_else(|_| {
+        go(false)?;
+        println!("  Note: its subtitles cannot be kept.");
+        Ok::<_, String>(())
+    })?;
+    Ok(tmp)
+}
+
 /// Deletes half-written files if anything goes wrong.
-struct Temp(PathBuf);
+pub struct Temp(pub PathBuf);
 impl Drop for Temp {
     fn drop(&mut self) {
         let _ = if self.0.is_dir() { std::fs::remove_dir_all(&self.0) } else { std::fs::remove_file(&self.0) };
     }
+}
+
+/// Formats the encoders take as they are: 4:2:0, 4:2:2 or 4:4:4, no
+/// transparency, 8 to 12 bits.
+fn plain_yuv(f: &str) -> bool {
+    let rest = f.strip_prefix("yuvj").or(f.strip_prefix("yuv")).unwrap_or("");
+    ["420p", "422p", "444p"].iter().any(|c| matches!(rest.strip_prefix(c), Some("" | "10le" | "12le")))
 }
 
 fn is_mp4(f: &Path) -> bool {
@@ -258,13 +303,12 @@ impl Job<'_> {
 
     /// Write to a temporary name next to the target, then move into place.
     fn finish(&self, out: &Path, write: impl FnOnce(&Path) -> Res<()>) -> Res<()> {
-        let name = out.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let tmp = Temp(out.with_file_name(format!("unfinished.{name}")));
+        let tmp = Temp(temp_name(out));
         write(&tmp.0)?;
-        if let Ok(time) = std::fs::metadata(self.src).and_then(|m| m.modified()) {
+        if let Ok(time) = std::fs::metadata(self.original).and_then(|m| m.modified()) {
             let _ = std::fs::OpenOptions::new().write(true).open(&tmp.0).and_then(|f| f.set_modified(time));
         }
-        std::fs::rename(&tmp.0, out).map_err(|e| format!("cannot write {}: {e}", out.display()))
+        place(&tmp.0, out)
     }
 
     /// Sound, subtitles and fonts, from input number `i`.
@@ -290,9 +334,16 @@ impl Job<'_> {
     /// Decode a few frames from both files and insist they are bit-for-bit equal.
     fn check_frames(&self, f: &Path, src_at: f64, out_at: f64, area: Rect) -> Res<()> {
         let crop = format!("crop={}:{}:{}:{}:exact=1", area.w(), area.h(), area.l, area.t);
-        let a = self.t.frame_sums(self.src, src_at, &crop, args!["-frames:v", "4"])?;
-        let b = self.t.frame_sums(f, out_at - 0.3, "null", args!["-t", "1.5"])?;
-        let same = a.is_empty() || b.windows(a.len()).any(|w| w == a);
+        // Windows wide enough for slow frame rates too.
+        let gap = self.p.dur / self.packets.len().max(1) as f64;
+        let a = self.t.frame_sums(self.src, src_at, &crop, args!["-frames:v", "4", "-t", format!("{:.3}", 0.5 + 2.0 * gap)])?;
+        let lead = 0.3 + gap;
+        let b = self.t.frame_sums(f, out_at - lead, "null", args!["-t", format!("{:.3}", 1.2 + lead + 6.0 * gap)])?;
+        if a.is_empty() {
+            // Only fine in a long pause between two frames, never at the start.
+            return if src_at > 0.0 { Ok(()) } else { Err("check failed: nothing to compare".into()) };
+        }
+        let same = b.windows(a.len()).any(|w| w == a);
         if same { Ok(()) } else { Err(format!("check failed: picture differs at {}", crate::clock(src_at))) }
     }
 
@@ -333,13 +384,16 @@ impl Job<'_> {
     /// One file per piece, each with its own crop, nothing re-encoded.
     pub fn split(&self, pieces: &[Piece], out: &Path) -> Res<Vec<PathBuf>> {
         let hdr = self.hdr()?;
+        if pieces.len() < 2 {
+            return Err("this video has no clean place to cut, so it cannot be split; use fit or crop".into());
+        }
         let (stem, ext) = (out.file_stem().unwrap_or_default().to_string_lossy(), out.extension().unwrap_or_default().to_string_lossy());
         let mut a = args!["-copyts", "-i", self.src];
         let mut files = Vec::new();
         for (i, x) in pieces.iter().enumerate() {
-            let area = snap(x.all, self.p, Some(hdr), 0);
+            let area = snap(x.all, self.p, Some(hdr), self.trim);
             let to = out.with_file_name(format!("{stem}.part{}.{ext}", i + 1));
-            let tmp = Temp(to.with_file_name(format!("unfinished.{stem}.part{}.{ext}", i + 1)));
+            let tmp = Temp(temp_name(&to));
             let keep = self.keep(x);
             a.extend(args!["-map", "0:V:0"]);
             a.extend(self.other_streams(0, out));
@@ -355,7 +409,7 @@ impl Job<'_> {
         }
         let mut done = Vec::new();
         for (tmp, to, _) in files {
-            std::fs::rename(&tmp.0, &to).map_err(|e| format!("cannot write {}: {e}", to.display()))?;
+            place(&tmp.0, &to)?;
             done.push(to);
         }
         Ok(done)
@@ -382,8 +436,8 @@ impl Job<'_> {
             let (x, y) = ((m.w() - w) / 4 * 2, (m.h() - h) / 4 * 2);
             let n = i + 1;
             s += &format!(
-                ";[s{n}]{},scale={w}:{h}:flags=lanczos,pad={}:{}:{x}:{y}[c{n}];[m{i}][c{n}]overlay=format=auto:enable='between(t,{:.7},{:.7})'[m{n}]",
-                crop(a), m.w(), m.h(), self.p.secs(c.first) - eps, self.p.secs(c.last) + eps
+                ";[s{n}]{},scale={w}:{h}:flags=lanczos:interl={},pad={}:{}:{x}:{y}[c{n}];[m{i}][c{n}]overlay=format=auto:enable='between(t,{:.7},{:.7})'[m{n}]",
+                crop(a), self.p.interlaced as u8, m.w(), m.h(), self.p.secs(c.first) - eps, self.p.secs(c.last) + eps
             );
         }
         s + &format!(";[m{}]null", changes.len())
@@ -405,8 +459,12 @@ impl Job<'_> {
             (true, false) => a.extend(args!["-qp", "0"]),
             _ => a.extend(args!["-crf", "13"]),
         }
+        if self.p.interlaced && !x265 {
+            a.extend(args!["-flags", "+ildct+ilme"]);
+            x.push(if self.p.top_first { "tff=1" } else { "bff=1" }.into());
+        }
         a.extend(args![if x265 { "-x265-params" } else { "-x264-params" }, x.join(":")]);
-        if self.p.pix_fmt.starts_with("yuv") {
+        if plain_yuv(&self.p.pix_fmt) {
             a.extend(args!["-pix_fmt", &self.p.pix_fmt]);
         }
         for (k, v) in &self.p.color {
@@ -421,12 +479,11 @@ impl Job<'_> {
         let hdr = self.hdr()?;
         let p = self.p;
         let bsf = hdr.filter(p, self.main);
-        let name = out.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let dir = Temp(out.with_file_name(format!("unfinished.{name}.parts")));
-        std::fs::create_dir_all(&dir.0).map_err(|e| format!("cannot write to {}: {e}", dir.0.display()))?;
+        let dir = Temp(temp_name(out).with_extension("parts"));
+        std::fs::create_dir(&dir.0).map_err(|e| format!("cannot write to {}: {e}", dir.0.display()))?;
 
         // MP4 parts keep both clocks (shown and decoded) of every frame exact.
-        let mut part = args!["-video_track_timescale", format!("{}", p.tb.1)];
+        let mut part = args!["-map_metadata", "-1", "-write_tmcd", "0", "-video_track_timescale", format!("{}", p.tb.1)];
         if p.codec == "hevc" {
             // hvc1 forbids changing headers mid-file, hev1 allows it.
             part.extend(args!["-tag:v", "hev1"]);
@@ -435,13 +492,16 @@ impl Job<'_> {
         let mut list = String::from("ffconcat version 1.0\n");
         for (i, x) in pieces.iter().enumerate() {
             let file = dir.0.join(format!("{i}.mp4"));
-            list += &format!("file {i}.mp4\n");
+            // "file:" plus a full path, or a # in a folder name would cut it short.
+            let full = std::env::current_dir().map_err(|e| e.to_string())?.join(&file);
+            list += &format!("file 'file:{}'\n", full.to_string_lossy().replace('\'', "'\\''"));
             if let Some(e) = x.end {
-                list += &format!("duration {:.6}\n", p.secs(e) - p.secs(x.start));
+                // Hidden frames before the start of a trimmed clip do not count.
+                list += &format!("duration {:.6}\n", p.secs(e) - p.secs(x.start).max(p.start));
             }
             if x.changes.is_empty() {
                 copy.extend(args!["-map", "0:V:0", "-c", "copy", "-bsf:v",
-                    format!("{},{}_mp4toannexb,{bsf}", self.keep(x), p.codec)]);
+                    format!("{},{}_mp4toannexb,dump_extra=freq=keyframe,{bsf}", self.keep(x), p.codec)]);
                 copy.extend(part.iter().cloned());
                 copy.push(file.into());
                 continue;
@@ -460,7 +520,7 @@ impl Job<'_> {
             let q = self.t.probe(&file)?;
             let h = header(self.t, &file, &q).ok_or("cannot read the re-encoded part")?;
             let cropped = dir.0.join(format!("{i}c.mp4"));
-            let mut a = args!["-copyts", "-i", &file, "-map", "0", "-c", "copy", "-bsf:v", h.filter(p, self.main)];
+            let mut a = args!["-copyts", "-i", &file, "-map", "0:v:0", "-c", "copy", "-bsf:v", h.filter(p, self.main)];
             a.extend(part.iter().cloned());
             a.push(OsString::from(&cropped));
             self.t.run("Re-encoding the changed part", f64::INFINITY, a)?;
@@ -473,15 +533,19 @@ impl Job<'_> {
         std::fs::write(&listing, list).map_err(|e| e.to_string())?;
 
         self.finish(out, |tmp| {
-            let mut a = args!["-itsoffset", format!("{:.6}", p.secs(self.first()) - p.start)];
+            let mut a = args!["-itsoffset", format!("{:.6}", (p.secs(self.first()) - p.start).max(0.0))];
             if p.rotation != 0.0 {
                 a.extend(args!["-display_rotation:v:0", format!("{}", p.rotation)]);
             }
-            a.extend(args!["-f", "concat", "-auto_convert", "0", "-i", &listing, "-i", self.src, "-map", "0:v:0"]);
+            a.extend(args!["-f", "concat", "-safe", "0", "-auto_convert", "0", "-i", &listing, "-i", self.src, "-map", "0:v:0"]);
             a.extend(self.other_streams(1, out));
             a.extend(args!["-map_metadata", "1", "-map_metadata:s:v:0", "1:s:v:0", "-map_chapters", "1", "-c", "copy"]);
             if p.codec == "hevc" && is_mp4(out) {
                 a.extend(args!["-tag:v", "hev1"]);
+            }
+            if is_mp4(out) {
+                // Trimmed clips start with hidden frames before zero; keep them there.
+                a.extend(args!["-avoid_negative_ts", "disabled"]);
             }
             a.push(OsString::from(tmp));
             self.t.run("Joining", p.dur, a)?;
@@ -526,6 +590,12 @@ impl Job<'_> {
     pub fn reencode(&self, changes: &[Change], out: &Path) -> Res<()> {
         let ten = self.p.pix_fmt.contains("p10") || self.p.pix_fmt.contains("p12");
         let codec = if self.p.codec == "hevc" || ten { "hevc" } else { "h264" };
+        if !plain_yuv(&self.p.pix_fmt) {
+            if self.lossless {
+                return Err(format!("cannot keep {} pixels exactly, so --lossless is not possible here", self.p.pix_fmt));
+            }
+            println!("  Note: {} pixels are converted to a common format.", self.p.pix_fmt);
+        }
         self.finish(out, |tmp| {
             let mut a = args!["-copyts", "-noautorotate", "-flags:v", "unaligned", "-i", self.src, "-map", "0:V:0"];
             a.extend(self.other_streams(0, out));
@@ -536,7 +606,19 @@ impl Job<'_> {
             }
             a.extend(args!["-avoid_negative_ts", "make_zero", tmp]);
             self.t.run("Re-encoding", self.p.dur, a)?;
-            self.check_size(tmp, self.main)
+            self.check_size(tmp, self.main)?;
+            if self.lossless {
+                if self.t.probe(tmp)?.pix_fmt != self.p.pix_fmt {
+                    return Err("check failed: the pixel format changed".into());
+                }
+                let hit = |s: f64| changes.iter().any(|c| {
+                    s + 2.0 > self.p.secs(c.first) - self.p.start && s < self.p.secs(c.last) - self.p.start + 1.0
+                });
+                for at in [0.0, self.p.dur * 0.5, self.p.dur * 0.95].into_iter().filter(|s| !hit(*s)) {
+                    self.check_frames(tmp, at, at, self.main)?;
+                }
+            }
+            Ok(())
         })
     }
 }

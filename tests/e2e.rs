@@ -266,3 +266,97 @@ fn vp9_needs_reencode_and_can_be_lossless() {
     assert_eq!(barless(&["--reencode", "--lossless"], &src).0, 0);
     assert!(sums(&d.0.join("a.cropped.mkv"), "null") == sums(&src, "crop=404:720:438:0:exact=1"));
 }
+
+#[test]
+fn ts_with_rare_keyframes_keeps_the_wide_part() {
+    let d = Dir::new("ts");
+    let src = d.0.join("a.ts");
+    let mut e = X264.to_vec();
+    e.extend(["-g", "600", "-sc_threshold", "0"]);
+    rotating(&src, 5.0, 7.0, 10.0, &e);
+    let (code, text) = barless(&["--scan"], &src);
+    assert!(code == 0 && text.contains("00:05.0 to 00:07.0"), "{text}");
+    let (code, text) = barless(&["--mode", "split"], &src);
+    assert!(code == 1 && text.contains("no clean place"), "{text}");
+    let (code, text) = barless(&["--mode", "fit"], &src);
+    assert!(code == 0 && text.contains("all of it re-encoded"), "{text}");
+    assert_eq!(d.files().len(), 2, "{:?}", d.files());
+    assert_eq!(sums(&d.0.join("a.cropped.mkv"), "null").len(), 300);
+}
+
+#[test]
+fn never_overwrites_anything() {
+    let d = Dir::new("keep");
+    let src = d.0.join("a.mp4");
+    rotating(&src, 3.0, 4.0, 7.0, X264);
+    std::fs::write(d.0.join("a.cropped.part2.mp4"), "mine").unwrap();
+    std::fs::write(d.0.join("unfinished.a.cropped.mp4"), "mine").unwrap();
+    assert_eq!(barless(&["--mode", "split"], &src).0, 0);
+    assert_eq!(barless(&["--mode", "fit"], &src).0, 0);
+    for f in ["a.cropped.part2.mp4", "unfinished.a.cropped.mp4"] {
+        assert_eq!(std::fs::read(d.0.join(f)).unwrap(), b"mine");
+    }
+    assert_eq!(d.files().len(), 7, "{:?}", d.files());
+}
+
+#[test]
+fn resolution_change_is_refused() {
+    let d = Dir::new("res");
+    let (a, b, src) = (d.0.join("1.ts"), d.0.join("2.ts"), d.0.join("a.ts"));
+    make(&a, "testsrc2=s=404x720:r=30:d=3,pad=1280:720:438:0[v]", 3.0, X264);
+    make(&b, "testsrc2=s=300x480:r=30:d=3,pad=640:480:170:0[v]", 3.0, X264);
+    std::fs::write(&src, [std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap()].concat()).unwrap();
+    let (code, text) = barless(&["--mode", "crop"], &src);
+    assert!(code == 1 && text.contains("resolution"), "{text}");
+    assert_eq!(d.files().len(), 3);
+}
+
+#[test]
+fn fit_open_gop_h264_in_a_folder_with_a_hash() {
+    let mut e = X264.to_vec();
+    e.extend(["-g", "30", "-sc_threshold", "0", "-bf", "0", "-x264-params", "open-gop=1"]);
+    fit("open #1 it's", "a.mp4", &e, 100);
+}
+
+#[test]
+fn slow_frame_rate_and_wide_pixels() {
+    let d = Dir::new("slow");
+    let src = d.0.join("a.mp4");
+    make(&src, "testsrc2=s=404x720:r=1:d=12,pad=1280:720:438:0,setsar=4/3[v]", 12.0, X264);
+    assert_eq!(barless(&[], &src).0, 0);
+    let out = d.0.join("a.cropped.mp4");
+    assert_eq!(show(&out, "stream=sample_aspect_ratio"), "4:3");
+    assert!(sums(&out, "null") == sums(&src, "crop=404:720:438:0:exact=1"));
+}
+
+#[test]
+fn trim_applies_to_split_and_lossless_refuses_odd_pixels() {
+    let d = Dir::new("trim");
+    let src = d.0.join("a.mp4");
+    rotating(&src, 3.0, 4.0, 7.0, X264);
+    assert_eq!(barless(&["--mode", "split", "--trim", "10"], &src).0, 0);
+    assert_eq!(show(&d.0.join("a.cropped.part1.mp4"), "stream=width"), "384");
+    assert_eq!(barless(&["--mode", "crop", "--trim", "900"], &src).0, 1);
+    let deep = d.0.join("b.mkv");
+    make(&deep, "testsrc2=s=404x720:r=30:d=1,pad=1280:720:438:0[v]", 1.0, &["-c:v", "ffv1", "-pix_fmt", "yuv420p16le"]);
+    assert_eq!(barless(&["--reencode", "--lossless"], &deep).0, 1);
+}
+
+#[test]
+fn fit_clip_trimmed_without_reencoding() {
+    // Such clips begin with hidden frames that players skip.
+    let d = Dir::new("elst");
+    let (a, src) = (d.0.join("raw.mp4"), d.0.join("a.mp4"));
+    let mut e = X264.to_vec();
+    e.extend(["-g", "30"]);
+    rotating(&a, 4.0, 5.0, 9.0, &e);
+    sh("ffmpeg", &["-v", "error", "-ss", "1.4", "-i", a.to_str().unwrap(), "-c", "copy", src.to_str().unwrap()]);
+    let (code, text) = barless(&["--mode", "fit"], &src);
+    assert_eq!(code, 0, "{text}");
+    let out = d.0.join("a.cropped.mp4");
+    let (v, w) = (times(&src, "v:0"), times(&out, "v:0"));
+    assert_eq!(v.len(), w.len());
+    assert!(v[0] < -0.1 && v.iter().zip(&w).all(|(x, y)| (x - y).abs() < 0.003), "{} {}", v[0], w[0]);
+    let (o, s) = (sums(&out, "null"), sums(&src, "crop=404:720:438:0:exact=1"));
+    assert!(o.len() == s.len() && o[..30] == s[..30] && o[140..] == s[140..]);
+}

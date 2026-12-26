@@ -49,6 +49,9 @@ pub struct Probe {
     pub h: usize,
     pub pix_fmt: String,
     pub interlaced: bool,
+    pub top_first: bool,
+    /// Seeking lands exactly where asked (true for MP4/MOV and MKV/WebM).
+    pub seekable: bool,
     /// Seconds per timestamp tick, as a fraction.
     pub tb: (i64, i64),
     pub rotation: f64,
@@ -93,7 +96,7 @@ impl Tools {
         let (out, _) = self.output(
             &self.ffprobe,
             args!["-v", "error", "-select_streams", "V:0", "-show_entries",
-                "stream=codec_name,width,height,pix_fmt,field_order,time_base,color_range,color_space,color_transfer,color_primaries:stream_side_data=rotation:format=start_time,duration",
+                "stream=codec_name,width,height,pix_fmt,field_order,time_base,color_range,color_space,color_transfer,color_primaries:stream_side_data=rotation:format=start_time,duration,format_name",
                 "-of", "default=noprint_wrappers=1", f],
         )?;
         let m: HashMap<&str, &str> = out.lines().filter_map(|l| l.trim().split_once('=')).collect();
@@ -123,6 +126,8 @@ impl Tools {
             h,
             pix_fmt: s("pix_fmt"),
             interlaced: !matches!(s("field_order").as_str(), "" | "progressive" | "unknown"),
+            top_first: s("field_order").starts_with('t'),
+            seekable: ["mov,", "matroska,"].iter().any(|k| s("format_name").starts_with(k)),
             tb,
             rotation: n("rotation").unwrap_or(0.0),
             rotated: n("rotation").map_or(false, |r| (r as i64).rem_euclid(180) == 90),
@@ -204,6 +209,7 @@ impl Tools {
             .map_err(|e| format!("cannot run ffmpeg: {e}"))?;
         let err = BufReader::new(child.stderr.take().unwrap());
         let (tx, rx) = mpsc::channel();
+        let size = format!("{}x{}", p.w, p.h);
         let log = std::thread::spawn(move || {
             let mut last = String::new();
             for l in err.split(b'\n').map_while(Result::ok) {
@@ -211,7 +217,8 @@ impl Tools {
                 if l.contains("showinfo") {
                     if let Some(x) = l.split(" pts:").nth(1) {
                         let pts = x.split_whitespace().next().and_then(|v| v.parse::<i64>().ok());
-                        let _ = tx.send(pts);
+                        let same = l.split(" s:").nth(1).and_then(|x| x.split_whitespace().next()) == Some(&size);
+                        let _ = tx.send((pts, same));
                     }
                 } else if !l.is_empty() {
                     last = l;
@@ -223,14 +230,23 @@ impl Tools {
         let mut buf = vec![0u8; p.w * p.h];
         while out.read_exact(&mut buf).is_ok() {
             match rx.recv() {
-                Ok(Some(pts)) => cb(pts, &buf),
-                Ok(None) => {}
+                Ok((_, false)) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("the video switches to another resolution partway, which barless cannot handle".into());
+                }
+                Ok((Some(pts), _)) => cb(pts, &buf),
+                Ok((None, _)) => {}
                 Err(_) => break,
             }
         }
         drop(out);
         let ok = child.wait().map_err(|e| e.to_string())?.success();
         let last = log.join().unwrap_or_default();
+        // A smaller size can end the stream with a short, unread frame.
+        if rx.try_iter().any(|x| !x.1) {
+            return Err("the video switches to another resolution partway, which barless cannot handle".into());
+        }
         if ok { Ok(()) } else { Err(format!("ffmpeg could not decode the video: {last}")) }
     }
 

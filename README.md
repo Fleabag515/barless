@@ -43,6 +43,8 @@ If a tall video goes wide for a moment, barless shows you when, and asks:
 
 Add `--mode fit` (or another) to stop it asking. A lossless cut is only possible at
 certain frames (keyframes), so `fit` may re-encode a little more than the moment itself.
+barless tells you how much. If a video has no usable cutting point at all, `split` is
+not offered and `fit` re-encodes the whole video.
 
 ## How it is lossless
 
@@ -55,7 +57,9 @@ Good to know:
 - **The bars are hidden, not erased.** Someone with the right tool can bring the
   hidden area back. Do not use this to remove something private; use `--reencode`.
 - The file size stays about the same.
-- Crops land on even pixels, so up to 1 pixel per side can go with the bars.
+- Crops land on even pixels, so a pixel or two per side can go with the bars.
+  Nearly black picture edges next to a black bar count as bar.
+- An existing file is never overwritten; the new one gets a number instead.
 - Some older software players round the left edge and show a thin strip of bar.
   If yours does, use `--reencode`.
 - `fit` with HEVC in MP4 writes the `hev1` type, which Apple players may refuse.
@@ -68,6 +72,9 @@ Good to know:
   `--rect W:H:X:Y` for those.
 - A shape change shorter than about 2 seconds can be missed. `--thorough` looks
   much closer and takes longer.
+- TS, AVI and similar files are first copied into a temporary MKV, so leave room for that.
+- A video that switches resolution partway is refused.
+- `split` drops a subtitle from the later part when it is on screen during a cut.
 - A flat margin that never changes counts as a bar, for example the white edge of
   a slideshow.
 

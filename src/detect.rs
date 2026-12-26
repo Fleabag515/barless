@@ -14,10 +14,10 @@ impl Rect {
         Rect { l: 0, t: 0, r: w, b: h }
     }
     pub fn w(&self) -> usize {
-        self.r - self.l
+        self.r.saturating_sub(self.l)
     }
     pub fn h(&self) -> usize {
-        self.b - self.t
+        self.b.saturating_sub(self.t)
     }
     pub fn union(self, o: Rect) -> Rect {
         Rect { l: self.l.min(o.l), t: self.t.min(o.t), r: self.r.max(o.r), b: self.b.max(o.b) }
@@ -86,6 +86,10 @@ fn flat_cols(px: &[u8], w: usize, a: Rect, tol: u8, from_right: bool) -> usize {
 /// black bars comes off too. `None` means the whole frame is flat.
 pub fn picture_area(px: &[u8], w: usize, h: usize, tol: u8) -> Option<Rect> {
     let mut a = Rect::full(w, h);
+    // Where each side stood after its last real bar. A thin flat layer further
+    // in only counts if a thick one follows; otherwise it is the soft edge of
+    // the picture, peeled a few shades at a time.
+    let mut solid = a;
     for _ in 0..8 {
         let before = a;
         a.t += flat_rows(px, w, a, tol, false);
@@ -101,7 +105,22 @@ pub fn picture_area(px: &[u8], w: usize, h: usize, tol: u8) -> Option<Rect> {
         if a == before {
             break;
         }
+        const THICK: usize = 8;
+        let real = |at_edge: bool, n: usize| at_edge || n >= THICK;
+        if real(before.t == 0, a.t - before.t) {
+            solid.t = a.t;
+        }
+        if real(before.b == h, before.b - a.b) {
+            solid.b = a.b;
+        }
+        if real(before.l == 0, a.l - before.l) {
+            solid.l = a.l;
+        }
+        if real(before.r == w, before.r - a.r) {
+            solid.r = a.r;
+        }
     }
+    let a = solid;
     if a.w() < 32 || a.h() < 32 {
         return (a.w() >= 8 && a.h() >= 8).then_some(a);
     }
@@ -133,7 +152,9 @@ fn smear(
     let c = median(all(outside(line(0))));
     let dev: Vec<usize> = (0..depth).map(|i| all(line(i)).map(|p| p.abs_diff(c) as usize).sum()).collect();
     let peak = dev.iter().max().copied().unwrap_or(0);
-    dev.iter().take(8).take_while(|d| **d * 5 < peak).count()
+    let n = dev.iter().take(8).take_while(|d| **d * 5 < peak).count();
+    // A ghost ends in a jump. A slow rise is a picture with a soft, dark edge.
+    if n > 0 && dev[n] >= dev[n - 1] * 2 { n } else { 0 }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -315,6 +336,18 @@ mod tests {
             }
         }
         assert_eq!(picture_area(&px, 200, 100, 10), Some(a));
+    }
+
+    #[test]
+    fn soft_dark_edge_is_picture() {
+        let mut px = vec![16u8; 200 * 100];
+        for y in 0..100 {
+            for x in 60..200 {
+                px[y * 200 + x] = (16 + (x - 59) * (2 + y % 5)).min(230) as u8;
+            }
+        }
+        let a = picture_area(&px, 200, 100, 10).unwrap();
+        assert!(a.l <= 64, "{a:?}");
     }
 
     #[test]
