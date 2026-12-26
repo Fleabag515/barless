@@ -1,0 +1,79 @@
+# barless
+
+Drop a video on it. It finds the bars and takes them off **without re-encoding**.
+
+- Black, gray, white or any flat colour, on any side
+- Borders around bars (gray frame outside, black bars inside)
+- Videos that change shape partway, such as a phone rotating for 10 seconds
+- One file of about 0.5 MB, no libraries. Windows, Linux, macOS
+
+The original is never changed. You get `name.cropped.mp4` next to it.
+
+## Install
+
+1. Install ffmpeg:
+
+   | System | Command |
+   |---|---|
+   | Windows | `winget install Gyan.FFmpeg` |
+   | macOS | `brew install ffmpeg` |
+   | Debian, Ubuntu, Mint | `sudo apt install ffmpeg` |
+
+2. Get barless: `cargo install --path .` in this folder, or take the ready-made
+   file for your system from the Releases page.
+
+## Use
+
+- **Windows:** drag videos or folders onto `barless.exe`.
+- **Anywhere:** run `barless`, drop a file into the terminal, press Enter.
+- **Scripts:** `barless --mode fit recordings/`
+
+`barless --scan video.mp4` only reports what it finds.
+
+## When the video changes shape partway
+
+If a tall video goes wide for a moment, barless shows you when, and asks:
+
+| Choice | Result | Quality |
+|---|---|---|
+| `fit` | One file. The wide moment is shrunk to fit inside | Only the seconds around it are re-encoded, all other frames are untouched |
+| `split` | Several files, each cropped its own way | Fully lossless |
+| `crop` | One file. The wide moment loses its sides | Fully lossless |
+| `skip` | Nothing | |
+
+Add `--mode fit` (or another) to stop it asking. A lossless cut is only possible at
+certain frames (keyframes), so `fit` may re-encode a little more than the moment itself.
+
+## How it is lossless
+
+H.264 and HEVC files have a setting in the header that says which part of the
+picture to show. barless changes that setting and copies the rest. It then
+decodes frames from both files and compares them bit for bit before it saves.
+
+Good to know:
+
+- **The bars are hidden, not erased.** Someone with the right tool can bring the
+  hidden area back. Do not use this to remove something private; use `--reencode`.
+- The file size stays about the same.
+- Crops land on even pixels, so up to 1 pixel per side can go with the bars.
+- Some older software players round the left edge and show a thin strip of bar.
+  If yours does, use `--reencode`.
+- `fit` with HEVC in MP4 writes the `hev1` type, which Apple players may refuse.
+- VP9, AV1 and other formats have no such setting. barless offers to re-encode
+  them at very high quality, or with `--reencode --lossless` at no loss at all.
+
+## What it does not catch
+
+- Blurred or moving bars, and bars with a logo or text in them. Use
+  `--rect W:H:X:Y` for those.
+- A shape change shorter than about 2 seconds can be missed. `--thorough` looks
+  much closer and takes longer.
+- A flat margin that never changes counts as a bar, for example the white edge of
+  a slideshow.
+
+## Build and test
+
+    cargo build --release
+    cargo test --release      # needs ffmpeg
+
+MIT license.
